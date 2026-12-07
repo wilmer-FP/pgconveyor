@@ -1,0 +1,214 @@
+# pgconveyor — design for v0.1
+
+Status: **draft for review** · Last updated: 2026-12-07
+
+pgconveyor is a background job queue that lives in PostgreSQL. Its protocol is a set of SQL functions, so a Go service and a Python service enqueue and process jobs with the same semantics. Go is the reference implementation; a small Python client lets [DermAI](https://github.com/wilmer-FP/dermai) move image analysis out of the HTTP request.
+
+## 1. Problem
+
+DermAI analyzes an image inside the request that uploads it. The analysis takes from under a second (OpenCV heuristic) to several seconds (U-Net on CPU), so:
+
+- the request holds a server thread for the whole analysis, and slow analyses risk client timeouts;
+- if the process dies mid-analysis, the analysis stays `processing` forever: nothing retries it;
+- there is no way to retry a failed analysis with backoff or to cap concurrent analyses.
+
+DermAI already runs PostgreSQL and already models analyses as `pending → processing → completed | failed`. Adding Redis or a message broker only for this would add a second stateful system to operate and back up.
+
+## 2. Goals and non-goals
+
+**Goals for v0.1**
+
+1. **Transactional enqueue.** A job can be inserted in the same transaction as the data it refers to: either both exist or neither does.
+2. **At-least-once execution.** A job that was enqueued is eventually run to completion, cancelled or discarded after its last attempt, even if workers crash.
+3. **No duplicate concurrent owners.** At any moment at most one worker holds a valid lease on a job; a worker whose lease expired cannot complete the job.
+4. **Retries** with exponential backoff and jitter, and a per-job maximum number of attempts.
+5. **Scheduling and priority:** run no earlier than `run_at`; higher priority first within a queue.
+6. **Idempotency keys:** enqueueing the same key twice while the first job is unfinished returns the existing job.
+7. **Cancellation** of jobs that have not finished.
+8. **Observability:** Prometheus metrics and structured logs.
+9. **Language-agnostic protocol:** any client that can call SQL functions gets the same behavior.
+10. **Documented, tested guarantees:** each guarantee above has an automated test that injects the failure it protects against.
+
+**Non-goals for v0.1**
+
+- *Exactly-once execution.* Not achievable in general; section 7 documents how handlers get exactly-once *effects* on the same database.
+- Recurring (cron) jobs, workflows or job dependencies.
+- A web dashboard (v0.1 ships a CLI).
+- Throughput beyond what a single PostgreSQL primary sustains; the benchmark documents where that limit is on a stated machine.
+
+## 3. Prior art
+
+PostgreSQL-backed queues are a solved problem in several ecosystems: River (Go), Oban (Elixir), pg-boss (Node.js), Procrastinate (Python), Conveyor (Deno/Node). They share the core technique used here: `SELECT … FOR UPDATE SKIP LOCKED` to claim rows without blocking other workers.
+
+pgconveyor does not aim to replace them. What it does differently:
+
+- the protocol is defined **in the database**, as SQL functions with a written contract, and the same contract tests run against the Go and the Python clients;
+- every delivery guarantee is backed by a **failure-injection test** (killed workers, restarted database, broken connections), and the guarantees are written down as falsifiable statements;
+- it is built together with a real consumer (DermAI), so the API is shaped by an actual integration.
+
+## 4. Architecture
+
+```
+ DermAI API (Python)                  PostgreSQL                       Workers
+┌──────────────────────┐   enqueue()  ┌───────────────────────────┐ claim()     ┌───────────────────────┐
+│ INSERT analysis      │ ───────────▶ │ schema conveyor           │ ◀────────── │ DermAI worker (Python)│
+│ + enqueue, same tx   │              │  · jobs table             │ heartbeat() │  runs the analysis     │
+└──────────────────────┘              │  · enqueue / claim /      │ complete()  └───────────────────────┘
+                                      │    heartbeat / complete / │ fail()      ┌───────────────────────┐
+ conveyorctl (Go CLI)                 │    fail / cancel          │ ◀────────── │ Go worker (SDK)       │
+  migrate · enqueue · inspect ──────▶ │  · NOTIFY on enqueue      │             │  reference runtime    │
+  retry · cancel · prune              └───────────────────────────┘             └───────────────────────┘
+                                                   ▲  metrics (queue depth, ages)
+                                       conveyorctl serve-metrics ── Prometheus
+```
+
+| Component | Language | Responsibility |
+|---|---|---|
+| `schema/` | SQL | Table, indexes, functions, versioned migrations |
+| `conveyor` (module) | Go | Client (enqueue, enqueue in a transaction) and worker runtime |
+| `cmd/conveyorctl` | Go | Migrations, inspection, manual retry/cancel, pruning, metrics endpoint |
+| `python/` | Python | Thin client: enqueue in a SQLAlchemy session; worker loop |
+
+There is no required background daemon: an expired lease is reclaimed by the next `claim()` (section 6), so correctness does not depend on a separate process being alive. Pruning old jobs and exporting metrics are operational tasks run by `conveyorctl`.
+
+## 5. Data model
+
+One table, `conveyor.jobs`:
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `bigint` identity | |
+| `queue` | `text` | e.g. `analysis` |
+| `kind` | `text` | handler name, e.g. `dermai.analyze_image` |
+| `args` | `jsonb` | handler input; treated as untrusted data |
+| `state` | enum | `available`, `running`, `succeeded`, `cancelled`, `discarded` |
+| `priority` | `smallint` | higher runs first |
+| `run_at` | `timestamptz` | not before this time |
+| `attempt` | `integer` | incremented on every claim; also the fencing token |
+| `max_attempts` | `integer` | default 5 |
+| `lease_expires_at` | `timestamptz` | set while `running` |
+| `worker_id` | `text` | current owner, for inspection |
+| `idempotency_key` | `text` | optional |
+| `errors` | `jsonb` | array of `{attempt, at, message}` |
+| `created_at`, `finished_at` | `timestamptz` | |
+
+Indexes:
+
+- claim path: `(queue, priority DESC, run_at, id) WHERE state IN ('available', 'running')` — finished jobs never slow down claiming;
+- idempotency: unique `(queue, idempotency_key) WHERE idempotency_key IS NOT NULL AND state IN ('available', 'running')`.
+
+State machine:
+
+```
+            enqueue
+               │
+               ▼
+          available ──── cancel ────▶ cancelled
+            ▲    │
+ fail, more │    │ claim (attempt += 1, lease)
+ attempts   │    ▼
+ left       └─ running ── complete ──▶ succeeded
+                 │  ▲
+                 │  └── lease expired → reclaimed by the next claim (attempt += 1)
+                 │
+                 └── fail, no attempts left ──▶ discarded
+```
+
+## 6. Protocol
+
+All functions live in the `conveyor` schema. Workers are granted `EXECUTE` on them and no direct write access to the table.
+
+| Function | Behavior |
+|---|---|
+| `enqueue(queue, kind, args, run_at, priority, max_attempts, idempotency_key) → id` | Inserts an `available` job and sends `NOTIFY conveyor_<queue>`. With an idempotency key already held by an unfinished job, returns that job's id and inserts nothing. Runs in the caller's transaction. |
+| `claim(queue, worker_id, batch, lease) → setof job` | Picks up to `batch` jobs that are `available` with `run_at <= now()`, **or** `running` with an expired lease, ordered by priority, run_at, id, using `FOR UPDATE SKIP LOCKED`. Sets `state = running`, `attempt = attempt + 1`, `lease_expires_at = now() + lease`, `worker_id`. |
+| `heartbeat(id, attempt, lease) → bool` | Extends the lease only if the job is still `running` with this `attempt`. `false` means the worker lost the job and must stop. |
+| `complete(id, attempt) → bool` | Marks `succeeded` only if still `running` with this `attempt`. Can run inside the handler's own transaction (section 7). |
+| `fail(id, attempt, message, retry_in) → state` | Appends the error. If attempts remain: `available` with `run_at = now() + retry_in`. Otherwise `discarded`. Ignored if the attempt is stale. |
+| `cancel(id) → bool` | Moves `available` or `running` jobs to `cancelled`; a running worker sees it at its next heartbeat. |
+
+**Fencing.** `attempt` is the fencing token. A worker that paused (GC, network partition) longer than its lease still holds the old attempt number; by then another worker has claimed the job with `attempt + 1`, so the first worker's `heartbeat`, `complete` and `fail` calls are no-ops that return `false`.
+
+**Waking workers.** Workers `LISTEN` for their queue and also poll at a fixed interval, because notifications are lost across reconnects and are unavailable behind PgBouncer in transaction mode. Polling is the correctness path; `NOTIFY` only reduces latency.
+
+**Backoff.** `retry_in` is computed by the client: `min(1 h, 5 s · 2^(attempt − 1))`, multiplied by a uniform random factor in [0.5, 1] ("equal jitter") so that jobs failing together do not retry together.
+
+## 7. Delivery guarantees
+
+Stated so that each one can be tested:
+
+| # | Guarantee | Failure it covers | Test |
+|---|---|---|---|
+| G1 | An enqueued job is not lost while it is unfinished. | Worker killed (`SIGKILL`) mid-job | Kill workers at random points; every job ends `succeeded`, `cancelled` or `discarded` |
+| G2 | A job enqueued in a rolled-back transaction never runs. | Producer transaction aborts | Enqueue then roll back; job never claimed |
+| G3 | At most one worker can complete a given attempt. | Worker paused past its lease | Pause a worker past its lease; its `complete` returns `false` and the job succeeds once |
+| G4 | A job is executed at least once, and may be executed more than once. | Crash after the side effect, before `complete` | Count handler invocations ≥ 1; duplicates only in injected-crash runs |
+| G5 | Retries stop after `max_attempts`; the job is `discarded` with every error recorded. | Handler always fails | Error history length equals `max_attempts` |
+| G6 | Unfinished jobs with the same idempotency key are not duplicated. | Producer retries a request | Concurrent enqueues with one key create one job |
+| G7 | The queue keeps working through a PostgreSQL restart. | Database restart, dropped connections | Restart the container mid-run; workers reconnect and G1 still holds |
+
+**Exactly-once effects.** When a handler's side effects are writes to the same PostgreSQL database, it can call `complete` in the same transaction as those writes. Either the writes and the completion commit together, or neither does and the job is retried. DermAI uses this: storing the analysis result and completing the job are one transaction. Effects outside the database (emails, HTTP calls) must be made idempotent by the handler, for example with the job id as an idempotency key.
+
+## 8. Go worker runtime
+
+- One worker per queue with a configurable concurrency (goroutines) and batch size.
+- A handler is a function `func(ctx context.Context, job *Job) error`. The `ctx` is cancelled when the lease is lost, the job is cancelled or the worker shuts down.
+- Heartbeat every `lease / 3`.
+- A panic in a handler is recovered and recorded as a failure.
+- Graceful shutdown: stop claiming, wait for in-flight jobs up to a timeout, then exit; unfinished jobs are reclaimed when their leases expire.
+- Handlers may return `conveyor.Cancel(err)` to discard without retrying and `conveyor.RetryIn(d, err)` to override the backoff.
+
+## 9. DermAI integration
+
+1. The endpoint that requests an analysis (`POST /api/v1/images/{id}/analyses`) inserts it as `pending` and enqueues `dermai.analyze_image` in the same transaction; it returns `202 Accepted` with the analysis id.
+2. A new `python -m app.worker` process claims jobs, sets the analysis to `processing`, runs the existing pipeline, then stores the result and completes the job in one transaction.
+3. A failure marks the job for retry; after the last attempt the analysis becomes `failed` with the last error.
+4. The frontend already shows the analysis status; it will poll the analysis until the status is final (it does not poll today).
+5. Browser-only mode is unchanged: it has no server.
+
+## 10. Testing strategy
+
+| Level | Tooling | What it proves |
+|---|---|---|
+| Unit | `go test`, pytest | Backoff, argument encoding, option validation |
+| SQL contract | Same test vectors run from Go and from Python | Both clients get identical behavior from the functions |
+| Integration | testcontainers-go and PostgreSQL 16 and 17 | Functions, migrations, `LISTEN/NOTIFY`, idempotency under concurrency |
+| Property | Random interleavings of enqueue, claim, heartbeat, complete, fail, cancel and lease expiry | Invariants: no lost job, one owner per attempt, terminal states are final |
+| Failure injection | Worker processes killed with `SIGKILL`; PostgreSQL container restarted; Toxiproxy for latency and connection resets | G1–G7 |
+| Race | `go test -race` | No data races in the runtime |
+
+CI runs everything except the long failure-injection runs, which run nightly and on demand.
+
+## 11. Benchmarks
+
+No figure is published without the script, the commit and the machine that produced it. The `bench/` directory will measure:
+
+- jobs per second (enqueue, claim, complete) for 1–64 workers;
+- latency from enqueue to start: p50, p95, p99, with and without `NOTIFY`;
+- the effect of a large number of finished jobs on claim latency.
+
+## 12. Observability
+
+Metrics (Prometheus): `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_total{state}`, `conveyor_job_duration_seconds` (histogram), `conveyor_jobs{queue,state}` (gauge), `conveyor_oldest_available_job_age_seconds`, `conveyor_lease_lost_total`. Logs: structured JSON (`log/slog`) with job id, kind, attempt and worker id.
+
+## 13. Security
+
+- Functions in a dedicated schema; a `conveyor_worker` role with `EXECUTE` only.
+- `args` is untrusted input: handlers validate it; nothing in it is interpolated into SQL.
+- No secrets in `args`; errors are truncated before storage to avoid leaking large payloads.
+
+## 14. Milestones
+
+| Milestone | Content | Done when |
+|---|---|---|
+| M1 · Protocol | Schema, functions, migrations, contract tests | G2, G3, G6 pass against PostgreSQL 16 and 17 |
+| M2 · Go runtime | Client, worker, heartbeats, shutdown, backoff | Integration and race tests pass |
+| M3 · Operations | `conveyorctl` (migrate, inspect, retry, cancel, prune), metrics | Usable without writing SQL |
+| M4 · Guarantees | Failure-injection suite, property tests, benchmarks | G1–G7 pass; benchmark report committed |
+| M5 · Python and DermAI | Python client; DermAI enqueues and processes in the background | DermAI CI green with a worker process; release `v0.1.0` |
+
+## 15. Open questions
+
+- Partition or archive finished jobs once the table is large, or is pruning enough for v0.1?
+- Should `claim` support several queues in one call?
+- Name: "Conveyor" is already a job queue for Deno/Node; keep `pgconveyor` or rename before the first release?

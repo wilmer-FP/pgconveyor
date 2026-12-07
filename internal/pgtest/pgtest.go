@@ -72,6 +72,24 @@ func Connect(t testing.TB, connString string) *pgx.Conn {
 	return conn
 }
 
+// WorkerRole creates a role that is a member of conveyor_worker, as an
+// application's database user would be, and returns its quoted name for use
+// with SET ROLE. The role is dropped when the test ends.
+func WorkerRole(t testing.TB, conn *pgx.Conn) string {
+	t.Helper()
+	name := pgx.Identifier{"conveyor_probe_" + RandomSuffix(t)}.Sanitize()
+	if _, err := conn.Exec(context.Background(), "CREATE ROLE "+name+" IN ROLE conveyor_worker"); err != nil {
+		t.Fatalf("create worker role: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.Exec(context.Background(), "RESET ROLE")
+		if _, err := conn.Exec(context.Background(), "DROP ROLE "+name); err != nil {
+			t.Errorf("drop role %s: %v", name, err)
+		}
+	})
+	return name
+}
+
 // RandomSuffix returns a short random lowercase hex string for unique names.
 func RandomSuffix(t testing.TB) string {
 	t.Helper()

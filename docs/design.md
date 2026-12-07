@@ -109,7 +109,8 @@ State machine:
  attempts   │    ▼
  left       └─ running ── complete ──▶ succeeded
                  │  ▲
-                 │  └── lease expired → reclaimed by the next claim (attempt += 1)
+                 │  └── lease expired → reclaimed by the next claim (attempt += 1),
+                 │      or discarded by it if no attempts are left
                  │
                  └── fail, no attempts left ──▶ discarded
 ```
@@ -121,7 +122,7 @@ All functions live in the `conveyor` schema. Workers are granted `EXECUTE` on th
 | Function | Behavior |
 |---|---|
 | `enqueue(queue, kind, args, run_at, priority, max_attempts, idempotency_key) → id` | Inserts an `available` job and sends `NOTIFY conveyor_<queue>`. With an idempotency key already held by an unfinished job, returns that job's id and inserts nothing; a concurrent enqueue with the same key waits for the holder's transaction (under `REPEATABLE READ` it fails with `serialization_failure` instead, and the caller retries). Runs in the caller's transaction. NULL arguments take their defaults. No notification is sent for jobs scheduled in the future. |
-| `claim(queue, worker_id, batch, lease) → setof job` | Picks up to `batch` jobs that are `available` with `run_at <= now()`, **or** `running` with an expired lease, ordered by priority, run_at, id, using `FOR UPDATE SKIP LOCKED`. Sets `state = running`, `attempt = attempt + 1`, `lease_expires_at = now() + lease`, `worker_id`. |
+| `claim(queue, worker_id, batch_size, lease) → setof job` | Picks up to `batch_size` jobs that are `available` with `run_at <= now()`, **or** `running` with an expired lease and attempts left, ordered by priority, run_at, id, using `FOR UPDATE SKIP LOCKED`. Sets `state = running`, `attempt = attempt + 1`, `lease_expires_at = now() + lease`, `worker_id`. A running job whose lease expired on its last attempt is `discarded` instead. Every expired lease is recorded in `errors` as `lease expired`. |
 | `heartbeat(id, attempt, lease) → bool` | Extends the lease only if the job is still `running` with this `attempt`. `false` means the worker lost the job and must stop. |
 | `complete(id, attempt) → bool` | Marks `succeeded` only if still `running` with this `attempt`. Can run inside the handler's own transaction (section 7). |
 | `fail(id, attempt, message, retry_in) → state` | Appends the error. If attempts remain: `available` with `run_at = now() + retry_in`. Otherwise `discarded`. Ignored if the attempt is stale. |
@@ -211,5 +212,4 @@ Metrics (Prometheus): `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_to
 
 - Partition or archive finished jobs once the table is large, or is pruning enough for v0.1?
 - Should `claim` support several queues in one call?
-- A running job whose lease expired after its last allowed attempt cannot be claimed again (`attempt` may not exceed `max_attempts`). Should `claim` discard it, recording a lease-expired error, or should a separate sweep do it? Leaning towards `claim`, which keeps the "no required daemon" property.
 - Name: "Conveyor" is already a job queue for Deno/Node; keep `pgconveyor` or rename before the first release?

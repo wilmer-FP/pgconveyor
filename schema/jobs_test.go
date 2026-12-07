@@ -86,7 +86,10 @@ func TestClaimQueryUsesClaimIndex(t *testing.T) {
 	var plan strings.Builder
 	rows, err := conn.Query(ctx, `EXPLAIN (COSTS OFF)
 		SELECT id FROM conveyor.jobs
-		WHERE queue = 'analysis' AND state IN ('available', 'running')
+		WHERE queue = 'analysis'
+		  AND state IN ('available', 'running')
+		  AND ((state = 'available' AND run_at <= now())
+		    OR (state = 'running' AND lease_expires_at <= now() AND attempt < max_attempts))
 		ORDER BY priority DESC, run_at, id
 		LIMIT 10`)
 	if err != nil {

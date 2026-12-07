@@ -57,12 +57,13 @@ CREATE UNIQUE INDEX jobs_idempotency_key_idx
     WHERE idempotency_key IS NOT NULL AND state IN ('available', 'running');
 
 -- Workers get EXECUTE on the protocol functions (added by later migrations)
--- and no direct access to the table.
+-- and no direct access to the table. Roles are global to the cluster, so two
+-- databases migrated at the same time can race to create it.
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'conveyor_worker') THEN
-        CREATE ROLE conveyor_worker NOLOGIN;
-    END IF;
+    CREATE ROLE conveyor_worker NOLOGIN;
+EXCEPTION
+    WHEN duplicate_object OR unique_violation THEN NULL;
 END
 $$;
 

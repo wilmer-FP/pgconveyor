@@ -22,8 +22,8 @@ func TestUpAppliesOnceAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(applied, []int{1}) {
-		t.Fatalf("first run applied %v, want [1]", applied)
+	if want := allVersions(t); !slices.Equal(applied, want) {
+		t.Fatalf("first run applied %v, want %v", applied, want)
 	}
 
 	applied, err = Up(ctx, conn)
@@ -75,8 +75,9 @@ func TestUpConcurrentCallersApplyEachMigrationOnce(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("errors: %v", errs)
 	}
-	if !slices.Equal(applied, []int{1}) {
-		t.Fatalf("applied across callers = %v, want [1]", applied)
+	slices.Sort(applied)
+	if want := allVersions(t); !slices.Equal(applied, want) {
+		t.Fatalf("applied across callers = %v, want %v", applied, want)
 	}
 }
 
@@ -140,13 +141,7 @@ func TestWorkerRoleHasNoTableAccess(t *testing.T) {
 	conn := pgtest.Connect(t, pgtest.NewDatabase(t))
 	mustUp(t, conn)
 
-	probe := pgx.Identifier{"conveyor_probe_" + pgtest.RandomSuffix(t)}.Sanitize()
-	if _, err := conn.Exec(ctx, "CREATE ROLE "+probe+" IN ROLE conveyor_worker"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _, _ = conn.Exec(context.Background(), "RESET ROLE; DROP ROLE "+probe) })
-
-	if _, err := conn.Exec(ctx, "SET ROLE "+probe); err != nil {
+	if _, err := conn.Exec(ctx, "SET ROLE "+pgtest.WorkerRole(t, conn)); err != nil {
 		t.Fatal(err)
 	}
 	for _, stmt := range []string{
@@ -160,6 +155,19 @@ func TestWorkerRoleHasNoTableAccess(t *testing.T) {
 			t.Errorf("%s: err = %v, want insufficient_privilege (42501)", stmt, err)
 		}
 	}
+}
+
+func allVersions(t *testing.T) []int {
+	t.Helper()
+	migrations, err := schema.Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := make([]int, len(migrations))
+	for i, m := range migrations {
+		versions[i] = m.Version
+	}
+	return versions
 }
 
 func mustUp(t *testing.T, conn *pgx.Conn) {

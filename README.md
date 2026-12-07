@@ -2,7 +2,7 @@
 
 Background jobs in PostgreSQL with tested delivery guarantees. The queue protocol is a set of SQL functions, so Go and Python services enqueue and process jobs with the same semantics, and a job can be enqueued in the same transaction as the data it refers to.
 
-> **Status: design phase.** Nothing is implemented yet. The design is open for review in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
+> **Status: early development.** The schema and its migration runner exist; the protocol functions and the workers do not yet. The design is in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
 
 ## Why
 
@@ -18,6 +18,25 @@ Background jobs in PostgreSQL with tested delivery guarantees. The queue protoco
 - A failure-injection suite for every documented guarantee, and reproducible benchmarks.
 
 Details: [design](docs/design.md) · [ADR 0001: protocol in PostgreSQL](docs/adr/0001-protocol-in-postgresql-functions.md) · [ADR 0002: at-least-once with fencing](docs/adr/0002-at-least-once-with-attempt-fencing.md) · [ADR 0003: Go reference runtime](docs/adr/0003-go-as-reference-runtime.md)
+
+## Development
+
+Requires Go 1.26 or later and a PostgreSQL 16 or 17 server for the integration tests.
+
+```sh
+go vet ./...
+go test ./...    # integration tests are skipped without a database
+```
+
+To run the integration tests, point them at a server where the role can create databases and roles. Each test creates its own database and drops it afterwards.
+
+```sh
+export PGCONVEYOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
+export PGCONVEYOR_REQUIRE_DB=1   # fail instead of skipping when the URL is missing
+go test -race ./...
+```
+
+Migrations live in `schema/migrations` as numbered SQL files, are embedded in the module and are applied by `migrate.Up`: in one transaction, under an advisory lock, recording a SHA-256 checksum of each file. An applied migration must never be edited; add a new one instead.
 
 ## Prior art
 

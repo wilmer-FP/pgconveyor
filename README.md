@@ -2,7 +2,7 @@
 
 Background jobs in PostgreSQL with tested delivery guarantees. The queue protocol is a set of SQL functions, so Go and Python services enqueue and process jobs with the same semantics, and a job can be enqueued in the same transaction as the data it refers to.
 
-> **Status: early development.** The schema and its migration runner exist; the protocol functions and the workers do not yet. The design is in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
+> **Status: early development.** The schema, its migration runner and the SQL protocol (enqueue, claim, heartbeat, complete, fail, cancel) exist; the Go client, the workers and the CLI do not yet. The design is in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
 
 ## Why
 

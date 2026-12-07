@@ -172,9 +172,9 @@ Stated so that each one can be tested:
 |---|---|---|
 | Unit | `go test`, pytest | Backoff, argument encoding, option validation |
 | SQL contract | Same test vectors run from Go and from Python | Both clients get identical behavior from the functions |
-| Integration | testcontainers-go and PostgreSQL 16 and 17 | Functions, migrations, `LISTEN/NOTIFY`, idempotency under concurrency |
+| Integration | PostgreSQL 16 and 17 from `PGCONVEYOR_TEST_DATABASE_URL` (service containers in CI); one throwaway database per test | Functions, migrations, `LISTEN/NOTIFY`, idempotency under concurrency |
 | Property | Random interleavings of enqueue, claim, heartbeat, complete, fail, cancel and lease expiry | Invariants: no lost job, one owner per attempt, terminal states are final |
-| Failure injection | Worker processes killed with `SIGKILL`; PostgreSQL container restarted; Toxiproxy for latency and connection resets | G1–G7 |
+| Failure injection | Worker processes killed with `SIGKILL`; PostgreSQL container restarted with testcontainers-go; Toxiproxy for latency and connection resets | G1–G7 |
 | Race | `go test -race` | No data races in the runtime |
 
 CI runs everything except the long failure-injection runs, which run nightly and on demand.
@@ -211,4 +211,5 @@ Metrics (Prometheus): `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_to
 
 - Partition or archive finished jobs once the table is large, or is pruning enough for v0.1?
 - Should `claim` support several queues in one call?
+- A running job whose lease expired after its last allowed attempt cannot be claimed again (`attempt` may not exceed `max_attempts`). Should `claim` discard it, recording a lease-expired error, or should a separate sweep do it? Leaning towards `claim`, which keeps the "no required daemon" property.
 - Name: "Conveyor" is already a job queue for Deno/Node; keep `pgconveyor` or rename before the first release?

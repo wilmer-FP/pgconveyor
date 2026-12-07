@@ -120,7 +120,7 @@ All functions live in the `conveyor` schema. Workers are granted `EXECUTE` on th
 
 | Function | Behavior |
 |---|---|
-| `enqueue(queue, kind, args, run_at, priority, max_attempts, idempotency_key) → id` | Inserts an `available` job and sends `NOTIFY conveyor_<queue>`. With an idempotency key already held by an unfinished job, returns that job's id and inserts nothing. Runs in the caller's transaction. |
+| `enqueue(queue, kind, args, run_at, priority, max_attempts, idempotency_key) → id` | Inserts an `available` job and sends `NOTIFY conveyor_<queue>`. With an idempotency key already held by an unfinished job, returns that job's id and inserts nothing; a concurrent enqueue with the same key waits for the holder's transaction (under `REPEATABLE READ` it fails with `serialization_failure` instead, and the caller retries). Runs in the caller's transaction. NULL arguments take their defaults. No notification is sent for jobs scheduled in the future. |
 | `claim(queue, worker_id, batch, lease) → setof job` | Picks up to `batch` jobs that are `available` with `run_at <= now()`, **or** `running` with an expired lease, ordered by priority, run_at, id, using `FOR UPDATE SKIP LOCKED`. Sets `state = running`, `attempt = attempt + 1`, `lease_expires_at = now() + lease`, `worker_id`. |
 | `heartbeat(id, attempt, lease) → bool` | Extends the lease only if the job is still `running` with this `attempt`. `false` means the worker lost the job and must stop. |
 | `complete(id, attempt) → bool` | Marks `succeeded` only if still `running` with this `attempt`. Can run inside the handler's own transaction (section 7). |

@@ -59,7 +59,16 @@ func runWorker(url string) error {
 		return err
 	}
 	defer pool.Close()
+	w, err := newWorker(pool)
+	if err != nil {
+		return err
+	}
+	return w.Run(ctx)
+}
 
+// newWorker returns a worker for chaos.work jobs. The handler records each
+// execution in chaos_runs, then sleeps for the job's duration.
+func newWorker(pool *pgxpool.Pool) (*pgconveyor.Worker, error) {
 	handlers := pgconveyor.NewHandlers()
 	pgconveyor.AddHandler(handlers, func(ctx context.Context, job *pgconveyor.Job[workArgs]) error {
 		// The side effect: one row per execution, committed before the job
@@ -75,16 +84,89 @@ func runWorker(url string) error {
 			return context.Cause(ctx)
 		}
 	})
-	w, err := pgconveyor.NewWorker(pool, handlers, pgconveyor.WorkerConfig{
+	return pgconveyor.NewWorker(pool, handlers, pgconveyor.WorkerConfig{
 		Concurrency:  4,
 		Lease:        lease,
 		PollInterval: 100 * time.Millisecond,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+}
+
+// newDatabase creates a migrated database with the chaos_runs table and
+// returns its URL and a pool for the test's own queries.
+func newDatabase(t *testing.T) (string, *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+	dbURL := pgtest.NewDatabase(t)
+	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
-		return err
+		t.Fatal(err)
 	}
-	return w.Run(ctx)
+	t.Cleanup(pool.Close)
+	if _, err := migrate.Up(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE chaos_runs (
+		job_id  bigint      NOT NULL,
+		attempt int         NOT NULL,
+		pid     int         NOT NULL,
+		at      timestamptz NOT NULL DEFAULT clock_timestamp())`); err != nil {
+		t.Fatal(err)
+	}
+	return dbURL, pool
+}
+
+// enqueueWork enqueues n jobs lasting 200–600ms each.
+func enqueueWork(t *testing.T, pool *pgxpool.Pool, rng *rand.Rand, n, maxAttempts int) {
+	t.Helper()
+	client := pgconveyor.NewClient(pool)
+	for range n {
+		args := workArgs{SleepMS: 200 + rng.IntN(400)}
+		if _, err := client.Enqueue(context.Background(), args, &pgconveyor.EnqueueOpts{MaxAttempts: maxAttempts}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// waitUntilFinished waits until no job is available or running. Query
+// errors are retried, since the server may be restarting.
+func waitUntilFinished(t *testing.T, pool *pgxpool.Pool, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		var unfinished int
+		err := pool.QueryRow(context.Background(),
+			"SELECT count(*) FROM conveyor.jobs WHERE state IN ('available', 'running')").Scan(&unfinished)
+		if err == nil && unfinished == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("jobs still unfinished after %v: %d (last error: %v)", timeout, unfinished, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// expectAllSucceeded checks G1 for jobs that have attempts to spare: a
+// final state other than succeeded would mean a broken guarantee.
+func expectAllSucceeded(t *testing.T, pool *pgxpool.Pool, jobs int) {
+	t.Helper()
+	var succeeded int
+	if err := pool.QueryRow(context.Background(),
+		"SELECT count(*) FROM conveyor.jobs WHERE state = 'succeeded'").Scan(&succeeded); err != nil {
+		t.Fatal(err)
+	}
+	if succeeded != jobs {
+		t.Errorf("G1: %d of %d jobs succeeded", succeeded, jobs)
+	}
+}
+
+// expectOneWorkerPerAttempt checks that each attempt was handed to one
+// worker only.
+func expectOneWorkerPerAttempt(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	expectNone(t, pool, "attempts executed by more than one worker", `
+		SELECT job_id, attempt FROM chaos_runs GROUP BY job_id, attempt HAVING count(*) > 1`)
 }
 
 // workerProcs keeps a fixed number of worker processes alive and collects
@@ -173,32 +255,10 @@ func TestKilledWorkersLoseNoJobs(t *testing.T) {
 	rng := rand.New(rand.NewPCG(s, s))
 	t.Logf("seed %d (set %s=%d to replay)", s, envSeed, s)
 
-	ctx := context.Background()
-	dbURL := pgtest.NewDatabase(t)
-	pool, err := pgxpool.New(ctx, dbURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	if _, err := migrate.Up(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, `CREATE TABLE chaos_runs (
-		job_id  bigint NOT NULL,
-		attempt int    NOT NULL,
-		pid     int    NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-
-	client := pgconveyor.NewClient(pool)
-	for range jobs {
-		// More attempts than kills: a job can only end discarded if a
-		// guarantee is broken, so every job must succeed.
-		args := workArgs{SleepMS: 200 + rng.IntN(400)}
-		if _, err := client.Enqueue(ctx, args, &pgconveyor.EnqueueOpts{MaxAttempts: kills + 5}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	dbURL, pool := newDatabase(t)
+	// More attempts than kills: a job can only end discarded if a guarantee
+	// is broken.
+	enqueueWork(t, pool, rng, jobs, kills+5)
 
 	procs := &workerProcs{t: t, dbURL: dbURL, procs: make([]*exec.Cmd, workers)}
 	t.Cleanup(procs.killAll) // before the database is dropped
@@ -213,40 +273,14 @@ func TestKilledWorkersLoseNoJobs(t *testing.T) {
 		procs.start(i)
 	}
 
-	deadline := time.Now().Add(90 * time.Second)
-	for {
-		var unfinished int
-		if err := pool.QueryRow(ctx,
-			"SELECT count(*) FROM conveyor.jobs WHERE state IN ('available', 'running')").Scan(&unfinished); err != nil {
-			t.Fatal(err)
-		}
-		if unfinished == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d jobs still unfinished after the kills stopped", unfinished)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+	waitUntilFinished(t, pool, 90*time.Second)
 	procs.killAll()
 	if out := procs.stderr.String(); out != "" {
 		t.Errorf("worker processes wrote to stderr:\n%s", out)
 	}
 
-	// G1: every job reached a final state, and with attempts to spare that
-	// state is succeeded.
-	var succeeded int
-	if err := pool.QueryRow(ctx,
-		"SELECT count(*) FROM conveyor.jobs WHERE state = 'succeeded'").Scan(&succeeded); err != nil {
-		t.Fatal(err)
-	}
-	if succeeded != jobs {
-		t.Errorf("G1: %d of %d jobs succeeded", succeeded, jobs)
-	}
-
-	// Each attempt is handed to one worker only.
-	expectNone(t, pool, "attempts executed by more than one worker", `
-		SELECT job_id, attempt FROM chaos_runs GROUP BY job_id, attempt HAVING count(*) > 1`)
+	expectAllSucceeded(t, pool, jobs) // G1
+	expectOneWorkerPerAttempt(t, pool)
 
 	// G4: every job ran at least once, never more often than it was claimed,
 	// and every attempt but the last ended with an expired lease. So a job
@@ -263,7 +297,7 @@ func TestKilledWorkersLoseNoJobs(t *testing.T) {
 
 	// The run proves nothing unless the kills interrupted jobs.
 	var reclaimed, duplicated int
-	if err := pool.QueryRow(ctx, `
+	if err := pool.QueryRow(context.Background(), `
 		SELECT count(*) FILTER (WHERE attempt > 1),
 		       count(*) FILTER (WHERE (SELECT count(*) FROM chaos_runs AS r WHERE r.job_id = j.id) > 1)
 		FROM conveyor.jobs AS j`).Scan(&reclaimed, &duplicated); err != nil {

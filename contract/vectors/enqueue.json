@@ -1,0 +1,58 @@
+{
+  "vectors": [
+    {
+      "description": "a new job is available with default values",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"assert_job": {"job": "$a", "state": "available", "attempt": 0, "max_attempts": 5, "priority": 0, "args": {}, "errors": []}}
+      ]
+    },
+    {
+      "description": "explicit values are stored and null arguments take their defaults",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "args": {"image_id": "abc", "size": 2}, "priority": 7, "max_attempts": 2}, "bind": "a"},
+        {"assert_job": {"job": "$a", "state": "available", "max_attempts": 2, "priority": 7, "args": {"image_id": "abc", "size": 2}}},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "args": null, "priority": null, "max_attempts": null, "run_in_seconds": null}, "bind": "b"},
+        {"assert_job": {"job": "$b", "state": "available", "max_attempts": 5, "priority": 0, "args": {}}}
+      ]
+    },
+    {
+      "description": "an unfinished job's idempotency key returns that job",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "idempotency_key": "image-1"}, "bind": "a"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "idempotency_key": "image-1"}, "expect": "$a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 10, "lease_seconds": 30}, "expect": [{"id": "$a"}]},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "idempotency_key": "image-1"}, "expect": "$a"}
+      ]
+    },
+    {
+      "description": "idempotency keys are scoped to the queue",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "idempotency_key": "image-1"}, "bind": "a"},
+        {"call": "enqueue", "args": {"queue": "other", "kind": "k", "idempotency_key": "image-1"}, "bind": "b"},
+        {"assert_job": {"job": "$b", "state": "available"}},
+        {"call": "claim", "args": {"queue": "other", "worker_id": "w1", "batch_size": 10, "lease_seconds": 30}, "expect": [{"id": "$b"}]}
+      ]
+    },
+    {
+      "description": "a finished job releases its idempotency key",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "idempotency_key": "image-1"}, "bind": "a"},
+        {"call": "cancel", "args": {"job_id": "$a"}, "expect": true},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "idempotency_key": "image-1"}, "bind": "b"},
+        {"assert_job": {"job": "$b", "state": "available"}},
+        {"assert_job": {"job": "$a", "state": "cancelled"}}
+      ]
+    },
+    {
+      "description": "invalid input is rejected by the table constraints",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "Not Valid", "kind": "k"}, "expect_error": "23514"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": ""}, "expect_error": "23514"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "args": [1, 2]}, "expect_error": "23514"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 0}, "expect_error": "23514"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "idempotency_key": ""}, "expect_error": "23514"}
+      ]
+    }
+  ]
+}

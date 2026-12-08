@@ -1,0 +1,33 @@
+{
+  "vectors": [
+    {
+      "description": "the owner extends its lease; nobody else can claim the job meanwhile",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "heartbeat", "args": {"job_id": "$a", "attempt": 1, "lease_seconds": 60}, "expect": true},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 1, "lease_seconds": 30}, "expect": []},
+        {"assert_job": {"job": "$a", "state": "running", "attempt": 1}}
+      ]
+    },
+    {
+      "description": "heartbeats on jobs that are not running return false",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "heartbeat", "args": {"job_id": "$a", "attempt": 0, "lease_seconds": 30}, "expect": false},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 1}, "expect": true},
+        {"call": "heartbeat", "args": {"job_id": "$a", "attempt": 1, "lease_seconds": 30}, "expect": false},
+        {"call": "heartbeat", "args": {"job_id": 999999, "attempt": 1, "lease_seconds": 30}, "expect": false}
+      ]
+    },
+    {
+      "description": "a lease must be positive",
+      "steps": [
+        {"call": "heartbeat", "args": {"job_id": 1, "attempt": 1, "lease_seconds": 0}, "expect_error": "22023"},
+        {"call": "heartbeat", "args": {"job_id": 1, "attempt": 1, "lease_seconds": -5}, "expect_error": "22023"},
+        {"call": "heartbeat", "args": {"job_id": 1, "attempt": 1, "lease_seconds": null}, "expect_error": "22023"}
+      ]
+    }
+  ]
+}

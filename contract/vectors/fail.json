@@ -1,0 +1,51 @@
+{
+  "vectors": [
+    {
+      "description": "a failure with attempts left makes the job available again after the delay",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 3}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "timeout", "retry_in_seconds": 60}, "expect": "available"},
+        {"assert_job": {"job": "$a", "state": "available", "attempt": 1, "errors": ["timeout"]}},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": []},
+        {"make_due": "$a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]}
+      ]
+    },
+    {
+      "description": "a failure without a delay can be claimed again at once",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "boom", "retry_in_seconds": null}, "expect": "available"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]}
+      ]
+    },
+    {
+      "description": "the last failure discards the job and keeps every error in order",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 2}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "first"}, "expect": "available"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 2, "message": "second"}, "expect": "discarded"},
+        {"assert_job": {"job": "$a", "state": "discarded", "attempt": 2, "errors": ["first", "second"]}},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": []}
+      ]
+    },
+    {
+      "description": "failing a job that is not running does nothing",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 0, "message": "x"}, "expect": null},
+        {"assert_job": {"job": "$a", "state": "available", "errors": []}}
+      ]
+    },
+    {
+      "description": "a negative retry delay is rejected",
+      "steps": [
+        {"call": "fail", "args": {"job_id": 1, "attempt": 1, "message": "x", "retry_in_seconds": -1}, "expect_error": "22023"}
+      ]
+    }
+  ]
+}

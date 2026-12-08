@@ -1,0 +1,29 @@
+{
+  "vectors": [
+    {
+      "description": "the owner completes a running job once",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 1}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "succeeded", "attempt": 1}},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 1}, "expect": false},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": []}
+      ]
+    },
+    {
+      "description": "an available job cannot be completed",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 0}, "expect": false},
+        {"assert_job": {"job": "$a", "state": "available"}}
+      ]
+    },
+    {
+      "description": "completing a missing job does nothing",
+      "steps": [
+        {"call": "complete", "args": {"job_id": 999999, "attempt": 1}, "expect": false}
+      ]
+    }
+  ]
+}

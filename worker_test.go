@@ -428,7 +428,130 @@ func TestHandlerContextIsCancelledWhenTheJobIsLost(t *testing.T) {
 	}
 }
 
-func TestRunStopsHandlersOnCancellation(t *testing.T) {
+// runningWorker is a worker whose Run the test stops and waits for itself.
+type runningWorker struct {
+	cancel context.CancelFunc
+	done   chan struct{} // closed when Run returns
+	err    error         // Run's result, set before done is closed
+}
+
+func (r *runningWorker) wait(t *testing.T) {
+	t.Helper()
+	<-r.done
+	if r.err != nil {
+		t.Fatalf("Run returned %v", r.err)
+	}
+}
+
+func runWorker(t *testing.T, pool *pgxpool.Pool, handlers *pgconveyor.Handlers, cfg pgconveyor.WorkerConfig) *runningWorker {
+	t.Helper()
+	cfg.Logger = quietLogger
+	w, err := pgconveyor.NewWorker(pool, handlers, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &runningWorker{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		r.err = w.Run(ctx)
+		close(r.done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-r.done
+	})
+	return r
+}
+
+func TestShutdownLetsRunningJobsFinish(t *testing.T) {
+	client, pool := newClient(t)
+	const lease = 300 * time.Millisecond
+	started, release := make(chan struct{}), make(chan struct{})
+	var cause atomic.Value
+	handlers := pgconveyor.NewHandlers()
+	pgconveyor.AddHandler(handlers, func(ctx context.Context, _ *pgconveyor.Job[blockArgs]) error {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			cause.Store(context.Cause(ctx))
+		}
+		return nil
+	})
+	id := mustEnqueue(t, client, blockArgs{}, nil)
+
+	worker := runWorker(t, pool, handlers, pgconveyor.WorkerConfig{
+		Lease: lease, ShutdownTimeout: 10 * time.Second,
+	})
+	<-started
+	worker.cancel()
+
+	// Past several leases the job must still be running and owned:
+	// heartbeats go on while the worker drains.
+	time.Sleep(3 * lease)
+	var owned bool
+	if err := pool.QueryRow(context.Background(),
+		"SELECT state = 'running' AND lease_expires_at > now() FROM conveyor.jobs WHERE id = $1", id,
+	).Scan(&owned); err != nil {
+		t.Fatal(err)
+	}
+	if !owned {
+		t.Fatalf("job is not running under a live lease while the worker drains: %+v", getJobRow(t, pool, id))
+	}
+	select {
+	case <-worker.done:
+		t.Fatal("Run returned before the running job finished")
+	default:
+	}
+
+	close(release)
+	worker.wait(t)
+	if c := cause.Load(); c != nil {
+		t.Fatalf("handler context was cancelled with %v", c)
+	}
+	if got := getJobRow(t, pool, id); got.State != "succeeded" || got.Attempt != 1 {
+		t.Fatalf("job = %+v, want succeeded on attempt 1", got)
+	}
+}
+
+func TestShutdownStopsClaiming(t *testing.T) {
+	client, pool := newClient(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	handlers := pgconveyor.NewHandlers()
+	pgconveyor.AddHandler(handlers, func(ctx context.Context, _ *pgconveyor.Job[blockArgs]) error {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil
+	})
+	var ran atomic.Int32
+	pgconveyor.AddHandler(handlers, func(context.Context, *pgconveyor.Job[echoArgs]) error {
+		ran.Add(1)
+		return nil
+	})
+	mustEnqueue(t, client, blockArgs{}, nil)
+
+	worker := runWorker(t, pool, handlers, pgconveyor.WorkerConfig{
+		Concurrency: 4, PollInterval: 20 * time.Millisecond,
+	})
+	<-started
+	worker.cancel()
+	id := mustEnqueue(t, client, echoArgs{N: 1}, nil)
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	worker.wait(t)
+
+	if ran.Load() != 0 {
+		t.Fatal("a job enqueued after cancellation was run")
+	}
+	if got := getJobRow(t, pool, id); got.State != "available" {
+		t.Fatalf("job enqueued after cancellation is %q, want available", got.State)
+	}
+}
+
+func TestShutdownTimeoutInterruptsJobs(t *testing.T) {
 	client, pool := newClient(t)
 	started := make(chan struct{})
 	observed := make(chan error, 1)
@@ -441,16 +564,37 @@ func TestRunStopsHandlersOnCancellation(t *testing.T) {
 	})
 	id := mustEnqueue(t, client, blockArgs{}, nil)
 
-	stop := startWorker(t, pool, handlers, pgconveyor.WorkerConfig{})
+	const timeout = 200 * time.Millisecond
+	worker := runWorker(t, pool, handlers, pgconveyor.WorkerConfig{ShutdownTimeout: timeout})
 	<-started
-	stop()
+	cancelledAt := time.Now()
+	worker.cancel()
+	worker.wait(t)
 
+	if elapsed := time.Since(cancelledAt); elapsed < timeout {
+		t.Fatalf("Run returned after %v, before the %v shutdown timeout", elapsed, timeout)
+	}
 	if cause := <-observed; !errors.Is(cause, pgconveyor.ErrWorkerStopped) {
 		t.Fatalf("cause = %v, want ErrWorkerStopped", cause)
 	}
 	// The interrupted attempt is not recorded as a failure; the lease expires.
 	if got := getJobRow(t, pool, id); got.State != "running" || len(got.Errors) != 0 {
 		t.Fatalf("job = %+v, want still running with no errors", got)
+	}
+}
+
+func TestShutdownWithoutRunningJobsIsImmediate(t *testing.T) {
+	_, pool := newClient(t)
+	handlers := pgconveyor.NewHandlers()
+	pgconveyor.AddHandler(handlers, func(context.Context, *pgconveyor.Job[echoArgs]) error { return nil })
+
+	worker := runWorker(t, pool, handlers, pgconveyor.WorkerConfig{ShutdownTimeout: time.Minute})
+	time.Sleep(100 * time.Millisecond)
+	cancelledAt := time.Now()
+	worker.cancel()
+	worker.wait(t)
+	if elapsed := time.Since(cancelledAt); elapsed > 5*time.Second {
+		t.Fatalf("an idle worker took %v to stop", elapsed)
 	}
 }
 
@@ -462,6 +606,7 @@ func TestNewWorkerValidatesConfig(t *testing.T) {
 	for name, cfg := range map[string]pgconveyor.WorkerConfig{
 		"invalid queue":         {Queue: "Bad Queue"},
 		"negative concurrency":  {Concurrency: -1},
+		"negative shutdown":     {ShutdownTimeout: -time.Second},
 		"batch size above 1000": {BatchSize: 1001},
 		"lease below 300ms":     {Lease: 100 * time.Millisecond},
 		"negative poll":         {PollInterval: -time.Second},

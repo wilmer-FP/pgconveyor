@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -51,10 +53,10 @@ func ExampleClient_EnqueueTx() {
 	}
 }
 
-// A worker for the analysis queue. Run returns after ctx is cancelled and
-// the running handlers have returned.
+// A worker for the analysis queue. On SIGINT or SIGTERM it stops claiming,
+// gives running jobs up to 20s to finish, and then Run returns.
 func ExampleNewWorker() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	pool, err := pgxpool.New(ctx, "postgres://localhost/app")
@@ -73,8 +75,9 @@ func ExampleNewWorker() {
 	})
 
 	worker, err := pgconveyor.NewWorker(pool, handlers, pgconveyor.WorkerConfig{
-		Queue:       "analysis",
-		Concurrency: 4,
+		Queue:           "analysis",
+		Concurrency:     4,
+		ShutdownTimeout: 20 * time.Second,
 	})
 	if err != nil {
 		panic(err)

@@ -46,7 +46,7 @@ Every function in the `conveyor` schema must be called by at least one vector; `
 | `available` → `running` | `claim.json` |
 | `running` → `succeeded` | `complete.json` |
 | `running` → `available` (failure, attempts left) | `fail.json` |
-| `running` → `discarded` (failure on the last attempt) | `fail.json` |
+| `running` → `discarded` (failure on the last attempt, or `discard`) | `fail.json` |
 | `running` → `running` (expired lease, next attempt) | `lease_expiry.json` |
 | `running` → `discarded` (expired lease on the last attempt) | `lease_expiry.json` |
 | `available` → `cancelled`, `running` → `cancelled` | `cancel.json` |

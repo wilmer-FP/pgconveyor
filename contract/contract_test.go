@@ -83,6 +83,7 @@ var functions = map[string]map[string]param{
 		"attempt":          {"attempt", "%s::integer"},
 		"message":          {"message", "%s::text"},
 		"retry_in_seconds": {"retry_in", "make_interval(secs => %s::double precision)"},
+		"discard":          {"discard", "%s::boolean"},
 	},
 	"cancel": {
 		"job_id": {"job_id", "%s::bigint"},

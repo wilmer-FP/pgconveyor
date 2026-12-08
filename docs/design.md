@@ -150,6 +150,8 @@ Stated so that each one can be tested:
 
 G1 and G4 are tested in [`chaos/`](../chaos/chaos_test.go): four worker processes run 150 jobs while twelve of them are killed with `SIGKILL` at random moments. Every job must succeed; every attempt must run on one worker at most; and a job may run more than once only when each earlier attempt ended with an expired lease. The test takes a few seconds and runs in CI on every push, and its seed is logged so a failure can be replayed.
 
+G7 is tested in [`chaos/restart_test.go`](../chaos/restart_test.go): two workers run 200 jobs while the server is restarted, once with `docker restart` and once by killing the container and starting it again, in a separate CI job. Every job must succeed, jobs must run after the restart, and each worker must be listening for notifications again, since polling alone would hide a listener that never reconnected.
+
 **Exactly-once effects.** When a handler's side effects are writes to the same PostgreSQL database, it can call `complete` in the same transaction as those writes. Either the writes and the completion commit together, or neither does and the job is retried. DermAI uses this: storing the analysis result and completing the job are one transaction. Effects outside the database (emails, HTTP calls) must be made idempotent by the handler, for example with the job id as an idempotency key.
 
 ## 8. Go worker runtime
@@ -177,10 +179,10 @@ G1 and G4 are tested in [`chaos/`](../chaos/chaos_test.go): four worker processe
 | SQL contract | Same test vectors run from Go and from Python | Both clients get identical behavior from the functions |
 | Integration | PostgreSQL 16 and 17 from `PGCONVEYOR_TEST_DATABASE_URL` (service containers in CI); one throwaway database per test | Functions, migrations, `LISTEN/NOTIFY`, idempotency under concurrency |
 | Property | Random interleavings of enqueue, claim, heartbeat, complete, fail, cancel and lease expiry | Invariants: no lost job, one owner per attempt, terminal states are final |
-| Failure injection | Worker processes killed with `SIGKILL`; PostgreSQL container restarted with testcontainers-go; Toxiproxy for latency and connection resets | G1–G7 |
+| Failure injection | Worker processes killed with `SIGKILL`; the PostgreSQL container restarted or killed with the Docker CLI | G1, G4, G7 |
 | Race | `go test -race` | No data races in the runtime |
 
-CI runs everything except the long failure-injection runs, which run nightly and on demand.
+CI runs the existing tests on each push. The restart test runs in its own job because it needs a PostgreSQL container it can restart; without `PGCONVEYOR_TEST_PG_RESTART` it is skipped. Network latency and partial connection failures are not tested yet.
 
 ## 11. Benchmarks
 

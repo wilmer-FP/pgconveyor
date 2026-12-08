@@ -100,6 +100,14 @@ export PGCONVEYOR_REQUIRE_DB=1   # fail instead of skipping when the URL is miss
 go test -race ./...
 ```
 
+The failure-injection tests in [`chaos/`](chaos/) kill worker processes during the normal run. The database restart test needs a server it may restart and a command that does it:
+
+```sh
+docker run -d --name pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:17
+export PGCONVEYOR_TEST_PG_RESTART='docker restart pg'
+go test -race -run TestWorkersSurviveDatabaseRestart -v ./chaos/
+```
+
 The SQL contract is pinned down by language-neutral test vectors in [`contract/`](contract/README.md), which every client must pass.
 
 Migrations live in `schema/migrations` as numbered SQL files, are embedded in the module and are applied by `migrate.Up`: in one transaction, under an advisory lock, recording a SHA-256 checksum of each file. An applied migration must never be edited; add a new one instead.

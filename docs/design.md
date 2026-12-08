@@ -148,6 +148,8 @@ Stated so that each one can be tested:
 | G6 | Unfinished jobs with the same idempotency key are not duplicated. | Producer retries a request | Concurrent enqueues with one key create one job |
 | G7 | The queue keeps working through a PostgreSQL restart. | Database restart, dropped connections | Restart the container mid-run; workers reconnect and G1 still holds |
 
+G1 and G4 are tested in [`chaos/`](../chaos/chaos_test.go): four worker processes run 150 jobs while twelve of them are killed with `SIGKILL` at random moments. Every job must succeed; every attempt must run on one worker at most; and a job may run more than once only when each earlier attempt ended with an expired lease. The test takes a few seconds and runs in CI on every push, and its seed is logged so a failure can be replayed.
+
 **Exactly-once effects.** When a handler's side effects are writes to the same PostgreSQL database, it can call `complete` in the same transaction as those writes. Either the writes and the completion commit together, or neither does and the job is retried. DermAI uses this: storing the analysis result and completing the job are one transaction. Effects outside the database (emails, HTTP calls) must be made idempotent by the handler, for example with the job id as an idempotency key.
 
 ## 8. Go worker runtime

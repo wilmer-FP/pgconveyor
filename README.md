@@ -25,7 +25,8 @@ Requires Go 1.26 or later and a PostgreSQL 16 or 17 server for the integration t
 
 ```sh
 go vet ./...
-go test ./...    # integration tests are skipped without a database
+golangci-lint run  # v2.15, configured in .golangci.yml
+go test ./...      # integration tests are skipped without a database
 ```
 
 To run the integration tests, point them at a server where the role can create databases and roles. Each test creates its own database and drops it afterwards.

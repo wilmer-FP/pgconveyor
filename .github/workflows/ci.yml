@@ -67,3 +67,48 @@ jobs:
 
       - name: Test
         run: go test -race -count=1 ./...
+
+  restart:
+    name: Database ${{ matrix.mode }} (G7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: restart
+            command: docker restart pg
+          - mode: crash
+            command: docker kill pg && docker start pg
+
+    env:
+      PGCONVEYOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
+      PGCONVEYOR_REQUIRE_DB: "1"
+      PGCONVEYOR_TEST_PG_RESTART: ${{ matrix.command }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+
+      # A plain container rather than a service, so that the test can
+      # restart it by name.
+      - name: Start PostgreSQL
+        run: |
+          docker run -d --name pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:17
+          for _ in $(seq 30); do
+            docker exec pg pg_isready -U postgres -h localhost && exit 0
+            sleep 1
+          done
+          docker logs pg
+          exit 1
+
+      # The test skips itself without PGCONVEYOR_TEST_PG_RESTART; the grep
+      # makes sure it ran.
+      - name: Test
+        run: |
+          set -o pipefail
+          go test -race -count=1 -run '^TestWorkersSurviveDatabaseRestart$' -v ./chaos/ | tee test.log
+          grep -q -- '--- PASS: TestWorkersSurviveDatabaseRestart' test.log

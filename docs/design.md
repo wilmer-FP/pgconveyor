@@ -65,7 +65,7 @@ pgconveyor does not aim to replace them. What it does differently:
 | Component | Language | Responsibility |
 |---|---|---|
 | `schema/` | SQL | Table, indexes, functions, versioned migrations |
-| `conveyor` (module) | Go | Client (enqueue, enqueue in a transaction) and worker runtime |
+| `pgconveyor` (module root) | Go | Client (enqueue, enqueue in a transaction) and worker runtime |
 | `cmd/conveyorctl` | Go | Migrations, inspection, manual retry/cancel, pruning, metrics endpoint |
 | `python/` | Python | Thin client: enqueue in a SQLAlchemy session; worker loop |
 
@@ -157,7 +157,7 @@ Stated so that each one can be tested:
 - Heartbeat every `lease / 3`.
 - A panic in a handler is recovered and recorded as a failure.
 - Graceful shutdown: stop claiming, wait for in-flight jobs up to a timeout, then exit; unfinished jobs are reclaimed when their leases expire.
-- Handlers may return `conveyor.Cancel(err)` to discard without retrying and `conveyor.RetryIn(d, err)` to override the backoff.
+- Handlers may return `pgconveyor.Cancel(err)` to discard without retrying and `pgconveyor.RetryIn(d, err)` to override the backoff.
 
 ## 9. DermAI integration
 

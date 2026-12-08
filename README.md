@@ -2,7 +2,7 @@
 
 Background jobs in PostgreSQL with tested delivery guarantees. The queue protocol is a set of SQL functions, so Go and Python services enqueue and process jobs with the same semantics, and a job can be enqueued in the same transaction as the data it refers to.
 
-> **Status: early development.** The schema, its migration runner and the SQL protocol (enqueue, claim, heartbeat, complete, fail, cancel) exist; so does the Go client for enqueuing. The workers and the CLI do not exist yet. The design is in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
+> **Status: early development.** The schema, its migration runner and the SQL protocol (enqueue, claim, heartbeat, complete, fail, cancel) exist; so do the Go client and worker runtime. Graceful shutdown with a timeout, the CLI, metrics and the Python client do not exist yet. The design is in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
 
 ## Why
 
@@ -50,6 +50,33 @@ return tx.Commit(ctx)
 ```
 
 Arguments are stored as a JSON object. Queue names, kinds and options are validated before reaching the database; invalid jobs fail with an error wrapping `pgconveyor.ErrInvalidJob`.
+
+## Running a worker
+
+```go
+handlers := pgconveyor.NewHandlers()
+pgconveyor.AddHandler(handlers, func(ctx context.Context, job *pgconveyor.Job[AnalyzeImage]) error {
+	if job.Args.ImageID == "" {
+		return pgconveyor.Cancel(errors.New("missing image id")) // discard, no retry
+	}
+	// ... analyze the image, honoring ctx ...
+	return nil
+})
+
+worker, err := pgconveyor.NewWorker(pool, handlers, pgconveyor.WorkerConfig{
+	Queue:       "analysis",
+	Concurrency: 4,
+})
+if err != nil {
+	return err
+}
+return worker.Run(ctx) // until ctx is cancelled
+```
+
+- A worker claims jobs in batches up to its concurrency and wakes on `NOTIFY`, polling every second in case a notification is missed.
+- Each running job heartbeats every third of its lease (default 30s). If the job is reclaimed, cancelled or its lease cannot be renewed, the handler's `ctx` is cancelled with `ErrJobLost` and its result is ignored.
+- Returning `nil` completes the job. An error retries it after `min(1h, 5s·2^(attempt−1))` scaled by a random factor in [0.5, 1); `pgconveyor.RetryIn(d, err)` chooses the delay and `pgconveyor.Cancel(err)` discards the job. A panic is recovered and recorded as a failure.
+- Jobs of a kind with no handler are retried, so a later deploy can still run them; arguments that do not decode into the handler's type discard the job.
 
 ## Development
 

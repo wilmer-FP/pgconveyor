@@ -2,6 +2,9 @@ package pgconveyor_test
 
 import (
 	"context"
+	"errors"
+	"os"
+	"os/signal"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -44,6 +47,39 @@ func ExampleClient_EnqueueTx() {
 		panic(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
+		panic(err)
+	}
+}
+
+// A worker for the analysis queue. Run returns after ctx is cancelled and
+// the running handlers have returned.
+func ExampleNewWorker() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	pool, err := pgxpool.New(ctx, "postgres://localhost/app")
+	if err != nil {
+		panic(err)
+	}
+	defer pool.Close()
+
+	handlers := pgconveyor.NewHandlers()
+	pgconveyor.AddHandler(handlers, func(ctx context.Context, job *pgconveyor.Job[AnalyzeImage]) error {
+		if job.Args.ImageID == "" {
+			return pgconveyor.Cancel(errors.New("missing image id")) // retrying cannot help
+		}
+		// ... analyze the image, honoring ctx ...
+		return nil
+	})
+
+	worker, err := pgconveyor.NewWorker(pool, handlers, pgconveyor.WorkerConfig{
+		Queue:       "analysis",
+		Concurrency: 4,
+	})
+	if err != nil {
+		panic(err)
+	}
+	if err := worker.Run(ctx); err != nil {
 		panic(err)
 	}
 }

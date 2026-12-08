@@ -1,0 +1,410 @@
+package pgconveyor
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"runtime/debug"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Job is a claimed job passed to a handler.
+type Job[T JobArgs] struct {
+	ID          int64
+	Kind        string
+	Args        T
+	Priority    int16
+	Attempt     int
+	MaxAttempts int
+}
+
+// Handler processes one job. Returning nil completes it; an error fails the
+// attempt and schedules a retry with backoff, unless it is Cancel or RetryIn.
+// ctx is cancelled when the worker loses the job or shuts down; see
+// ErrJobLost and ErrWorkerStopped.
+type Handler[T JobArgs] func(ctx context.Context, job *Job[T]) error
+
+// rawJob is a claimed job before its arguments are decoded.
+type rawJob struct {
+	id          int64
+	kind        string
+	args        []byte
+	priority    int16
+	attempt     int32
+	maxAttempts int32
+}
+
+type rawHandler func(ctx context.Context, job rawJob) error
+
+// Handlers maps job kinds to handlers. Register them with AddHandler before
+// starting a worker.
+type Handlers struct {
+	byKind map[string]rawHandler
+}
+
+// NewHandlers returns an empty handler registry.
+func NewHandlers() *Handlers {
+	return &Handlers{byKind: map[string]rawHandler{}}
+}
+
+// AddHandler registers fn for the kind of T. T must be a non-pointer type
+// whose Kind method works on its zero value. Registering a kind twice
+// panics, like registering a pattern twice on an http.ServeMux.
+func AddHandler[T JobArgs](h *Handlers, fn Handler[T]) {
+	var zero T
+	kind := zero.Kind()
+	if _, exists := h.byKind[kind]; exists {
+		panic(fmt.Sprintf("pgconveyor: handler for kind %q registered twice", kind))
+	}
+	h.byKind[kind] = func(ctx context.Context, raw rawJob) error {
+		job := &Job[T]{
+			ID:          raw.id,
+			Kind:        raw.kind,
+			Priority:    raw.priority,
+			Attempt:     int(raw.attempt),
+			MaxAttempts: int(raw.maxAttempts),
+		}
+		if err := json.Unmarshal(raw.args, &job.Args); err != nil {
+			return Cancel(fmt.Errorf("decode args of %s: %w", kind, err))
+		}
+		return fn(ctx, job)
+	}
+}
+
+// WorkerConfig configures a Worker. Zero fields take the documented defaults.
+//
+// A worker keeps one pool connection for LISTEN and briefly uses others to
+// claim, heartbeat and record results, so the pool should allow at least
+// Concurrency + 2 connections.
+type WorkerConfig struct {
+	// Queue to work on. Default "default".
+	Queue string
+	// Concurrency is the maximum number of jobs run at once. Default 10.
+	Concurrency int
+	// BatchSize is the maximum number of jobs claimed per query.
+	// Default: Concurrency, capped at 100.
+	BatchSize int
+	// Lease is how long a claimed job stays owned without a heartbeat.
+	// Heartbeats are sent every Lease/3. Default 30s, minimum 300ms.
+	Lease time.Duration
+	// PollInterval bounds how long an idle worker waits before claiming
+	// again when no notification arrives. Default 1s.
+	PollInterval time.Duration
+	// WorkerID identifies this worker in conveyor.jobs.worker_id.
+	// Default: host name, process id and a random suffix.
+	WorkerID string
+	// Logger receives operational logs. Default slog.Default().
+	Logger *slog.Logger
+}
+
+// Worker claims and runs the jobs of one queue.
+type Worker struct {
+	pool     *pgxpool.Pool
+	handlers map[string]rawHandler
+	cfg      WorkerConfig
+	log      *slog.Logger
+}
+
+// NewWorker validates cfg and returns a worker. handlers must not be
+// modified afterwards.
+func NewWorker(pool *pgxpool.Pool, handlers *Handlers, cfg WorkerConfig) (*Worker, error) {
+	if cfg.Queue == "" {
+		cfg.Queue = DefaultQueue
+	}
+	if !queueName.MatchString(cfg.Queue) {
+		return nil, fmt.Errorf("pgconveyor: invalid queue %q", cfg.Queue)
+	}
+	if cfg.Concurrency == 0 {
+		cfg.Concurrency = 10
+	}
+	if cfg.BatchSize == 0 {
+		cfg.BatchSize = min(cfg.Concurrency, 100)
+	}
+	if cfg.Lease == 0 {
+		cfg.Lease = 30 * time.Second
+	}
+	if cfg.PollInterval == 0 {
+		cfg.PollInterval = time.Second
+	}
+	switch {
+	case cfg.Concurrency < 1:
+		return nil, fmt.Errorf("pgconveyor: concurrency must be positive, got %d", cfg.Concurrency)
+	case cfg.BatchSize < 1 || cfg.BatchSize > 1000:
+		return nil, fmt.Errorf("pgconveyor: batch size must be between 1 and 1000, got %d", cfg.BatchSize)
+	case cfg.Lease < 300*time.Millisecond:
+		return nil, fmt.Errorf("pgconveyor: lease must be at least 300ms, got %v", cfg.Lease)
+	case cfg.PollInterval < 0:
+		return nil, fmt.Errorf("pgconveyor: poll interval must not be negative, got %v", cfg.PollInterval)
+	case handlers == nil || len(handlers.byKind) == 0:
+		return nil, errors.New("pgconveyor: no handlers registered")
+	}
+	if cfg.WorkerID == "" {
+		cfg.WorkerID = defaultWorkerID()
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	return &Worker{
+		pool:     pool,
+		handlers: handlers.byKind,
+		cfg:      cfg,
+		log:      cfg.Logger.With("queue", cfg.Queue, "worker_id", cfg.WorkerID),
+	}, nil
+}
+
+func defaultWorkerID() string {
+	host, err := os.Hostname()
+	if err != nil {
+		host = "unknown"
+	}
+	suffix := make([]byte, 3)
+	_, _ = rand.Read(suffix)
+	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(suffix))
+}
+
+// Run claims and runs jobs until ctx is cancelled. It then stops claiming,
+// cancels the context of running handlers with ErrWorkerStopped, waits for
+// them to return and returns nil. Jobs that did not finish keep running in
+// the database until their leases expire and another worker reclaims them.
+func (w *Worker) Run(ctx context.Context) error {
+	jobsCtx, stopJobs := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer stopJobs(ErrWorkerStopped)
+
+	wake := make(chan struct{}, 1)
+	var listenerDone sync.WaitGroup
+	listenerDone.Go(func() { w.listen(ctx, wake) })
+
+	slots := make(chan struct{}, w.cfg.Concurrency)
+	var running sync.WaitGroup
+
+	for ctx.Err() == nil {
+		free := cap(slots) - len(slots)
+		if free == 0 {
+			select {
+			case slots <- struct{}{}: // wait for one slot, then give it back
+				<-slots
+			case <-ctx.Done():
+			}
+			continue
+		}
+
+		jobs, err := w.claim(ctx, min(free, w.cfg.BatchSize))
+		if err != nil {
+			if ctx.Err() == nil {
+				w.log.Error("claim failed", "error", err)
+				w.sleep(ctx, wake)
+			}
+			continue
+		}
+		for _, job := range jobs {
+			slots <- struct{}{}
+			running.Go(func() {
+				defer func() { <-slots }()
+				w.runJob(jobsCtx, job)
+			})
+		}
+		if len(jobs) == 0 {
+			w.sleep(ctx, wake)
+		}
+	}
+
+	stopJobs(ErrWorkerStopped)
+	running.Wait()
+	listenerDone.Wait()
+	return nil
+}
+
+// sleep waits for a notification, the poll interval or cancellation.
+func (w *Worker) sleep(ctx context.Context, wake <-chan struct{}) {
+	timer := time.NewTimer(w.cfg.PollInterval)
+	defer timer.Stop()
+	select {
+	case <-wake:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+// listen holds one connection with LISTEN on the queue's channel and turns
+// notifications into wake-ups. Polling covers the time it is disconnected.
+func (w *Worker) listen(ctx context.Context, wake chan<- struct{}) {
+	channel := pgx.Identifier{"conveyor_" + w.cfg.Queue}.Sanitize()
+	for ctx.Err() == nil {
+		err := func() error {
+			pooled, err := w.pool.Acquire(ctx)
+			if err != nil {
+				return err
+			}
+			// A connection in LISTEN state must not go back to the pool.
+			conn := pooled.Hijack()
+			defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+
+			if _, err := conn.Exec(ctx, "LISTEN "+channel); err != nil {
+				return err
+			}
+			for {
+				if _, err := conn.WaitForNotification(ctx); err != nil {
+					return err
+				}
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			}
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		w.log.Warn("listener disconnected; relying on polling until it reconnects", "error", err)
+		select {
+		case <-time.After(w.cfg.PollInterval):
+		case <-ctx.Done():
+		}
+	}
+}
+
+func (w *Worker) claim(ctx context.Context, n int) ([]rawJob, error) {
+	rows, err := w.pool.Query(ctx,
+		"SELECT id, kind, args, priority, attempt, max_attempts FROM conveyor.claim($1, $2, $3, $4)",
+		w.cfg.Queue, w.cfg.WorkerID, n, w.cfg.Lease)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (rawJob, error) {
+		var j rawJob
+		err := row.Scan(&j.id, &j.kind, &j.args, &j.priority, &j.attempt, &j.maxAttempts)
+		return j, err
+	})
+}
+
+func (w *Worker) runJob(jobsCtx context.Context, job rawJob) {
+	log := w.log.With("job_id", job.id, "kind", job.kind, "attempt", job.attempt)
+	ctx, cancel := context.WithCancelCause(jobsCtx)
+	defer cancel(nil)
+
+	var heartbeats sync.WaitGroup
+	stopHeartbeats := make(chan struct{})
+	heartbeats.Go(func() { w.heartbeat(ctx, cancel, job, stopHeartbeats, log) })
+
+	err := w.handle(ctx, job)
+
+	close(stopHeartbeats)
+	heartbeats.Wait()
+
+	// A failure after the job was lost or the worker stopped is usually the
+	// interruption itself: recording it would spend a retry, or discard a
+	// job on its last attempt. The job is left to fencing or lease expiry.
+	// A success is always recorded; fencing rejects it if the job was lost.
+	if cause := context.Cause(ctx); err != nil && cause != nil {
+		log.Info("job interrupted", "cause", cause, "handler_error", err)
+		return
+	}
+	w.record(job, err, log)
+}
+
+// handle runs the handler, turning a panic into an error.
+func (w *Worker) handle(ctx context.Context, job rawJob) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+		}
+	}()
+	h, ok := w.handlers[job.kind]
+	if !ok {
+		return fmt.Errorf("no handler registered for kind %q", job.kind)
+	}
+	return h(ctx, job)
+}
+
+// heartbeat renews the lease every Lease/3 until stop is closed. It cancels
+// the job with ErrJobLost when the database says the attempt is no longer
+// running, or when no heartbeat has succeeded for a whole lease.
+func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, job rawJob, stop <-chan struct{}, log *slog.Logger) {
+	interval := w.cfg.Lease / 3
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	lastRenewed := time.Now()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		callCtx, done := context.WithTimeout(ctx, interval)
+		var owned bool
+		err := w.pool.QueryRow(callCtx, "SELECT conveyor.heartbeat($1, $2, $3)",
+			job.id, job.attempt, w.cfg.Lease).Scan(&owned)
+		done()
+
+		switch {
+		case err == nil && owned:
+			lastRenewed = time.Now()
+		case err == nil:
+			cancel(ErrJobLost)
+			return
+		case ctx.Err() != nil:
+			return
+		default:
+			log.Warn("heartbeat failed", "error", err)
+			if time.Since(lastRenewed) >= w.cfg.Lease {
+				cancel(ErrJobLost)
+				return
+			}
+		}
+	}
+}
+
+// record stores the handler's result. It runs after the handler returned,
+// so it uses its own context.
+func (w *Worker) record(job rawJob, handlerErr error, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), w.cfg.Lease)
+	defer cancel()
+
+	if handlerErr == nil {
+		var ok bool
+		if err := w.pool.QueryRow(ctx, "SELECT conveyor.complete($1, $2)", job.id, job.attempt).Scan(&ok); err != nil {
+			log.Error("complete failed", "error", err)
+		} else if !ok {
+			log.Warn("job lost before it could be completed")
+		}
+		return
+	}
+
+	var (
+		retryIn = defaultBackoff(int(job.attempt))
+		discard bool
+		ri      *retryInError
+		ce      *cancelError
+	)
+	switch {
+	case errors.As(handlerErr, &ce):
+		discard = true
+	case errors.As(handlerErr, &ri):
+		retryIn = ri.delay
+	}
+
+	var state *string
+	err := w.pool.QueryRow(ctx, "SELECT conveyor.fail($1, $2, $3, $4, $5)::text",
+		job.id, job.attempt, handlerErr.Error(), retryIn, discard).Scan(&state)
+	switch {
+	case err != nil:
+		log.Error("fail failed", "error", err, "handler_error", handlerErr)
+	case state == nil:
+		log.Warn("job lost before its failure could be recorded", "handler_error", handlerErr)
+	default:
+		log.Warn("job failed", "error", handlerErr, "state", *state, "retry_in", retryIn)
+	}
+}

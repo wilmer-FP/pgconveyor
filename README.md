@@ -2,7 +2,7 @@
 
 Background jobs in PostgreSQL with tested delivery guarantees. The queue protocol is a set of SQL functions, so Go and Python services enqueue and process jobs with the same semantics, and a job can be enqueued in the same transaction as the data it refers to.
 
-> **Status: early development.** The schema, its migration runner and the SQL protocol (enqueue, claim, heartbeat, complete, fail, cancel) exist; the Go client, the workers and the CLI do not yet. The design is in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
+> **Status: early development.** The schema, its migration runner and the SQL protocol (enqueue, claim, heartbeat, complete, fail, cancel) exist; so does the Go client for enqueuing. The workers and the CLI do not exist yet. The design is in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
 
 ## Why
 
@@ -18,6 +18,38 @@ Background jobs in PostgreSQL with tested delivery guarantees. The queue protoco
 - A failure-injection suite for every documented guarantee, and reproducible benchmarks.
 
 Details: [design](docs/design.md) · [ADR 0001: protocol in PostgreSQL](docs/adr/0001-protocol-in-postgresql-functions.md) · [ADR 0002: at-least-once with fencing](docs/adr/0002-at-least-once-with-attempt-fencing.md) · [ADR 0003: Go reference runtime](docs/adr/0003-go-as-reference-runtime.md)
+
+## Enqueuing from Go
+
+```go
+type AnalyzeImage struct {
+	ImageID string `json:"image_id"`
+}
+
+func (AnalyzeImage) Kind() string { return "dermai.analyze_image" }
+
+if _, err := migrate.Up(ctx, pool); err != nil { // once, at deploy time
+	return err
+}
+client := pgconveyor.NewClient(pool)
+
+// The job exists only if the transaction commits.
+tx, err := pool.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx)
+// ... insert the analysis row with tx ...
+if _, err := client.EnqueueTx(ctx, tx, AnalyzeImage{ImageID: id}, &pgconveyor.EnqueueOpts{
+	Queue:          "analysis",
+	IdempotencyKey: "analysis-" + id,
+}); err != nil {
+	return err
+}
+return tx.Commit(ctx)
+```
+
+Arguments are stored as a JSON object. Queue names, kinds and options are validated before reaching the database; invalid jobs fail with an error wrapping `pgconveyor.ErrInvalidJob`.
 
 ## Development
 

@@ -34,6 +34,26 @@
       ]
     },
     {
+      "description": "discard gives up at once although attempts are left",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 5}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "bad input", "discard": true}, "expect": "discarded"},
+        {"assert_job": {"job": "$a", "state": "discarded", "attempt": 1, "errors": ["bad input"]}},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": []}
+      ]
+    },
+    {
+      "description": "discard false or null keeps retrying",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "x", "discard": false}, "expect": "available"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 2, "message": "y", "discard": null}, "expect": "available"}
+      ]
+    },
+    {
       "description": "failing a job that is not running does nothing",
       "steps": [
         {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},

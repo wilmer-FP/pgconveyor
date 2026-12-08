@@ -37,6 +37,8 @@ export PGCONVEYOR_REQUIRE_DB=1   # fail instead of skipping when the URL is miss
 go test -race ./...
 ```
 
+The SQL contract is pinned down by language-neutral test vectors in [`contract/`](contract/README.md), which every client must pass.
+
 Migrations live in `schema/migrations` as numbered SQL files, are embedded in the module and are applied by `migrate.Up`: in one transaction, under an advisory lock, recording a SHA-256 checksum of each file. An applied migration must never be edited; add a new one instead.
 
 ## Prior art

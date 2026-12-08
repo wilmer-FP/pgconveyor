@@ -1,0 +1,60 @@
+{
+  "vectors": [
+    {
+      "description": "an expired lease is reclaimed with the next attempt and recorded",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"expire_lease": "$a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]},
+        {"assert_job": {"job": "$a", "state": "running", "attempt": 2, "errors": ["lease expired"]}}
+      ]
+    },
+    {
+      "description": "an expired lease on the last attempt discards the job",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 1}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"expire_lease": "$a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 10, "lease_seconds": 30}, "expect": []},
+        {"assert_job": {"job": "$a", "state": "discarded", "attempt": 1, "errors": ["lease expired"]}}
+      ]
+    },
+    {
+      "description": "a live lease on the last attempt is left alone",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 1}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a"}]},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 10, "lease_seconds": 30}, "expect": []},
+        {"assert_job": {"job": "$a", "state": "running", "errors": []}}
+      ]
+    },
+    {
+      "description": "the owner keeps a job whose lease expired while nobody reclaimed it",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"expire_lease": "$a"},
+        {"call": "heartbeat", "args": {"job_id": "$a", "attempt": 1, "lease_seconds": 30}, "expect": true},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 1, "lease_seconds": 30}, "expect": []},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 1}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "succeeded", "errors": []}}
+      ]
+    },
+    {
+      "description": "a stale attempt cannot heartbeat, complete or fail",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"expire_lease": "$a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]},
+        {"call": "heartbeat", "args": {"job_id": "$a", "attempt": 1, "lease_seconds": 30}, "expect": false},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 1}, "expect": false},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "late"}, "expect": null},
+        {"assert_job": {"job": "$a", "state": "running", "attempt": 2, "errors": ["lease expired"]}},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 2}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "succeeded", "attempt": 2, "errors": ["lease expired"]}}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "vectors": [
+    {
+      "description": "an available job is cancelled and never claimed",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "cancel", "args": {"job_id": "$a"}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "cancelled", "attempt": 0}},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": []}
+      ]
+    },
+    {
+      "description": "a running job is cancelled and its worker learns it at the next heartbeat",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "cancel", "args": {"job_id": "$a"}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "cancelled", "attempt": 1}},
+        {"call": "heartbeat", "args": {"job_id": "$a", "attempt": 1, "lease_seconds": 30}, "expect": false},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 1}, "expect": false},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "x"}, "expect": null},
+        {"assert_job": {"job": "$a", "state": "cancelled", "errors": []}}
+      ]
+    },
+    {
+      "description": "terminal states are final",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "done"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$done"}]},
+        {"call": "complete", "args": {"job_id": "$done", "attempt": 1}, "expect": true},
+        {"call": "cancel", "args": {"job_id": "$done"}, "expect": false},
+        {"assert_job": {"job": "$done", "state": "succeeded"}},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 1}, "bind": "dead"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$dead"}]},
+        {"call": "fail", "args": {"job_id": "$dead", "attempt": 1, "message": "x"}, "expect": "discarded"},
+        {"call": "cancel", "args": {"job_id": "$dead"}, "expect": false},
+        {"assert_job": {"job": "$dead", "state": "discarded"}},
+        {"call": "cancel", "args": {"job_id": "$done"}, "expect": false},
+        {"call": "cancel", "args": {"job_id": 999999}, "expect": false}
+      ]
+    }
+  ]
+}

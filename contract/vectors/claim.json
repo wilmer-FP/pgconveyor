@@ -1,0 +1,47 @@
+{
+  "vectors": [
+    {
+      "description": "an available job becomes running with attempt 1",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "dermai.analyze_image", "args": {"image_id": "abc"}}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 10, "lease_seconds": 30},
+         "expect": [{"id": "$a", "kind": "dermai.analyze_image", "args": {"image_id": "abc"}, "attempt": 1, "max_attempts": 5, "priority": 0}]},
+        {"assert_job": {"job": "$a", "state": "running", "attempt": 1}},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 10, "lease_seconds": 30}, "expect": []}
+      ]
+    },
+    {
+      "description": "jobs are claimed by priority, then age, up to the batch size",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "low"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "priority": 5}, "bind": "high"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "priority": 5, "run_in_seconds": -60}, "bind": "high_older"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "low_second"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 3, "lease_seconds": 30},
+         "expect": [{"id": "$high_older"}, {"id": "$high"}, {"id": "$low"}]},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 3, "lease_seconds": 30},
+         "expect": [{"id": "$low_second"}]}
+      ]
+    },
+    {
+      "description": "scheduled jobs and other queues are not claimed",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "other", "kind": "k"}},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "run_in_seconds": 3600}, "bind": "later"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 10, "lease_seconds": 30}, "expect": []},
+        {"make_due": "$later"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 10, "lease_seconds": 30}, "expect": [{"id": "$later"}]}
+      ]
+    },
+    {
+      "description": "invalid arguments are rejected",
+      "steps": [
+        {"call": "claim", "args": {"queue": "q", "worker_id": "", "batch_size": 1, "lease_seconds": 30}, "expect_error": "22023"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 0, "lease_seconds": 30}, "expect_error": "22023"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1001, "lease_seconds": 30}, "expect_error": "22023"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 0}, "expect_error": "22023"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": null}, "expect_error": "22023"}
+      ]
+    }
+  ]
+}

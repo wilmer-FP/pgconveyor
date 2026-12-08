@@ -99,6 +99,9 @@ type WorkerConfig struct {
 	// PollInterval bounds how long an idle worker waits before claiming
 	// again when no notification arrives. Default 1s.
 	PollInterval time.Duration
+	// ShutdownTimeout is how long Run lets running jobs finish after its
+	// context is cancelled before it interrupts them. Default 10s.
+	ShutdownTimeout time.Duration
 	// WorkerID identifies this worker in conveyor.jobs.worker_id.
 	// Default: host name, process id and a random suffix.
 	WorkerID string
@@ -135,6 +138,9 @@ func NewWorker(pool *pgxpool.Pool, handlers *Handlers, cfg WorkerConfig) (*Worke
 	if cfg.PollInterval == 0 {
 		cfg.PollInterval = time.Second
 	}
+	if cfg.ShutdownTimeout == 0 {
+		cfg.ShutdownTimeout = 10 * time.Second
+	}
 	switch {
 	case cfg.Concurrency < 1:
 		return nil, fmt.Errorf("pgconveyor: concurrency must be positive, got %d", cfg.Concurrency)
@@ -144,6 +150,8 @@ func NewWorker(pool *pgxpool.Pool, handlers *Handlers, cfg WorkerConfig) (*Worke
 		return nil, fmt.Errorf("pgconveyor: lease must be at least 300ms, got %v", cfg.Lease)
 	case cfg.PollInterval < 0:
 		return nil, fmt.Errorf("pgconveyor: poll interval must not be negative, got %v", cfg.PollInterval)
+	case cfg.ShutdownTimeout < 0:
+		return nil, fmt.Errorf("pgconveyor: shutdown timeout must not be negative, got %v", cfg.ShutdownTimeout)
 	case handlers == nil || len(handlers.byKind) == 0:
 		return nil, errors.New("pgconveyor: no handlers registered")
 	}
@@ -171,10 +179,13 @@ func defaultWorkerID() string {
 	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(suffix))
 }
 
-// Run claims and runs jobs until ctx is cancelled. It then stops claiming,
-// cancels the context of running handlers with ErrWorkerStopped, waits for
-// them to return and returns nil. Jobs that did not finish keep running in
-// the database until their leases expire and another worker reclaims them.
+// Run claims and runs jobs until ctx is cancelled, then shuts down: it stops
+// claiming and lets running jobs finish, still renewing their leases, for up
+// to ShutdownTimeout. When the timeout passes it cancels the context of the
+// remaining handlers with ErrWorkerStopped. Run returns nil once every
+// handler has returned, so a handler that ignores its context delays it.
+// Interrupted jobs stay running in the database until their leases expire
+// and another worker reclaims them.
 func (w *Worker) Run(ctx context.Context) error {
 	jobsCtx, stopJobs := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer stopJobs(ErrWorkerStopped)
@@ -217,10 +228,33 @@ func (w *Worker) Run(ctx context.Context) error {
 		}
 	}
 
-	stopJobs(ErrWorkerStopped)
-	running.Wait()
+	w.drain(&running, len(slots), stopJobs)
 	listenerDone.Wait()
 	return nil
+}
+
+// drain waits for running jobs to return, interrupting them with
+// ErrWorkerStopped when ShutdownTimeout passes first.
+func (w *Worker) drain(running *sync.WaitGroup, inFlight int, stopJobs context.CancelCauseFunc) {
+	done := make(chan struct{})
+	go func() {
+		running.Wait()
+		close(done)
+	}()
+	if inFlight > 0 {
+		w.log.Info("shutting down; waiting for running jobs", "jobs", inFlight, "timeout", w.cfg.ShutdownTimeout)
+	}
+
+	timer := time.NewTimer(w.cfg.ShutdownTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
+	w.log.Warn("shutdown timeout reached; interrupting running jobs")
+	stopJobs(ErrWorkerStopped)
+	<-done
 }
 
 // sleep waits for a notification, the poll interval or cancellation.

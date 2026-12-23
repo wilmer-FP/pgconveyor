@@ -6,7 +6,9 @@ without it unless PGCONVEYOR_REQUIRE_DB=1. Each test gets its own database.
 
 import os
 import secrets
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,3 +82,49 @@ def get_job(db: psycopg.Connection[Any], job_id: int) -> JobRow:
     assert row is not None, f"job {job_id} does not exist"
     row["errors"] = [entry["message"] for entry in row["errors"]]
     return JobRow(**row)
+
+
+def wait_until(condition: Callable[[], bool], what: str, timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.01)
+
+
+class RunningWorker:
+    """A worker running in a thread of the test."""
+
+    def __init__(self, worker: pgconveyor.Worker) -> None:
+        self.worker = worker
+        self._thread = threading.Thread(target=worker.run)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.worker.stop()
+
+    def join(self, timeout: float = 15) -> None:
+        self._thread.join(timeout)
+        assert not self._thread.is_alive(), "worker did not stop"
+
+    def is_running(self) -> bool:
+        return self._thread.is_alive()
+
+
+StartWorker = Callable[..., RunningWorker]
+
+
+@pytest.fixture
+def start_worker(database: str) -> Iterator[StartWorker]:
+    """Start workers that are stopped when the test ends."""
+    started: list[RunningWorker] = []
+
+    def start(handlers: Mapping[str, pgconveyor.Handler], **options: Any) -> RunningWorker:
+        running = RunningWorker(pgconveyor.Worker(database, handlers, **options))
+        started.append(running)
+        return running
+
+    yield start
+    for running in started:
+        running.stop()
+    for running in started:
+        running.join()

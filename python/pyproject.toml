@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "pgconveyor"
 version = "0.1.0.dev0"
-description = "Python client for pgconveyor, a PostgreSQL-native job queue"
+description = "Python client and worker for pgconveyor, a PostgreSQL-native job queue"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -51,7 +51,8 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "C4", "N", "PT", "RET", "RUF", "S", "SIM", "UP"]
 ignore = [
-    "N818", # exceptions are named for what happened, as in the Go client
+    "N818", # Cancel, RetryIn and JobLost name what happens, as in the Go client
+    "S311", # retry jitter does not need a cryptographic generator
 ]
 
 [tool.ruff.lint.per-file-ignores]

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -432,7 +433,7 @@ func (w *Worker) record(job rawJob, handlerErr error, log *slog.Logger) {
 
 	var state *string
 	err := w.pool.QueryRow(ctx, "SELECT conveyor.fail($1, $2, $3, $4, $5)::text",
-		job.id, job.attempt, handlerErr.Error(), retryIn, discard).Scan(&state)
+		job.id, job.attempt, storableText(handlerErr.Error()), retryIn, discard).Scan(&state)
 	switch {
 	case err != nil:
 		log.Error("fail failed", "error", err, "handler_error", handlerErr)
@@ -441,4 +442,10 @@ func (w *Worker) record(job rawJob, handlerErr error, log *slog.Logger) {
 	default:
 		log.Warn("job failed", "error", handlerErr, "state", *state, "retry_in", retryIn)
 	}
+}
+
+// storableText replaces what a PostgreSQL text value cannot hold: NUL bytes
+// and invalid UTF-8.
+func storableText(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", "\uFFFD"), "\uFFFD")
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -257,6 +258,24 @@ func TestWorkerDiscardsOnCancel(t *testing.T) {
 
 	if got := getJobRow(t, pool, id); got.Attempt != 1 || len(got.Errors) != 1 || got.Errors[0] != "image is not a photo" {
 		t.Fatalf("job = %+v, want discarded after one attempt", got)
+	}
+}
+
+// PostgreSQL text cannot hold NUL bytes or invalid UTF-8. An error carrying
+// them must still be recorded, or the job would stay running until its lease
+// expires and the reason would be lost.
+func TestWorkerRecordsErrorsPostgreSQLCannotStore(t *testing.T) {
+	client, pool := newClient(t)
+	handlers := pgconveyor.NewHandlers()
+	pgconveyor.AddHandler(handlers, func(context.Context, *pgconveyor.Job[echoArgs]) error {
+		return pgconveyor.Cancel(errors.New("bad header \x00\xff in image"))
+	})
+	id := mustEnqueue(t, client, echoArgs{N: 1}, nil)
+	startWorker(t, pool, handlers, pgconveyor.WorkerConfig{})
+
+	waitFor(t, 10*time.Second, "job to be discarded", stateIs(t, pool, id, "discarded"))
+	if got, want := getJobRow(t, pool, id).Errors, []string{"bad header \uFFFD\uFFFD in image"}; !slices.Equal(got, want) {
+		t.Fatalf("errors = %q, want %q", got, want)
 	}
 }
 

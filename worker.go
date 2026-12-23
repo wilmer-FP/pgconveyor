@@ -26,6 +26,52 @@ type Job[T JobArgs] struct {
 	Priority    int16
 	Attempt     int
 	MaxAttempts int
+
+	completion *completion
+}
+
+// CompleteTx marks the job succeeded in tx, which the handler then commits:
+// results written with tx and the completion take effect together, or neither
+// does and the job is retried. It returns an error wrapping ErrJobLost when
+// this attempt no longer owns the job; the handler must then roll tx back.
+//
+// Call it last, right before committing: the lease is not renewed afterwards.
+func (j *Job[T]) CompleteTx(ctx context.Context, tx pgx.Tx) error {
+	// A heartbeat would wait for the row lock that tx is about to take.
+	j.completion.set(true)
+	var owned bool
+	err := tx.QueryRow(ctx, "SELECT conveyor.complete($1, $2)", j.ID, j.Attempt).Scan(&owned)
+	if err == nil && !owned {
+		err = ErrJobLost
+	}
+	if err != nil {
+		j.completion.set(false)
+		return fmt.Errorf("pgconveyor: complete job %d: %w", j.ID, err)
+	}
+	return nil
+}
+
+// completion records whether the handler completed the job itself. Its mutex
+// is held during each heartbeat, so that none is in flight once set returns.
+// A nil completion, as in a Job built by a handler's unit test, does nothing.
+type completion struct {
+	mu   sync.Mutex
+	done bool
+}
+
+func (c *completion) set(done bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.done = done
+}
+
+func (c *completion) isDone() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.done
 }
 
 // Handler processes one job. Returning nil completes it; an error fails the
@@ -42,6 +88,7 @@ type rawJob struct {
 	priority    int16
 	attempt     int32
 	maxAttempts int32
+	completion  *completion
 }
 
 type rawHandler func(ctx context.Context, job rawJob) error
@@ -73,6 +120,7 @@ func AddHandler[T JobArgs](h *Handlers, fn Handler[T]) {
 			Priority:    raw.priority,
 			Attempt:     int(raw.attempt),
 			MaxAttempts: int(raw.maxAttempts),
+			completion:  raw.completion,
 		}
 		if err := json.Unmarshal(raw.args, &job.Args); err != nil {
 			return Cancel(fmt.Errorf("decode args of %s: %w", kind, err))
@@ -315,7 +363,7 @@ func (w *Worker) claim(ctx context.Context, n int) ([]rawJob, error) {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (rawJob, error) {
-		var j rawJob
+		j := rawJob{completion: &completion{}}
 		err := row.Scan(&j.id, &j.kind, &j.args, &j.priority, &j.attempt, &j.maxAttempts)
 		return j, err
 	})
@@ -342,6 +390,9 @@ func (w *Worker) runJob(jobsCtx context.Context, job rawJob) {
 	if cause := context.Cause(ctx); err != nil && cause != nil {
 		log.Info("job interrupted", "cause", cause, "handler_error", err)
 		return
+	}
+	if err == nil && job.completion.isDone() {
+		return // recorded by the handler's transaction
 	}
 	w.record(job, err, log)
 }
@@ -378,11 +429,7 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, 
 		case <-ticker.C:
 		}
 
-		callCtx, done := context.WithTimeout(ctx, interval)
-		var owned bool
-		err := w.pool.QueryRow(callCtx, "SELECT conveyor.heartbeat($1, $2, $3)",
-			job.id, job.attempt, w.cfg.Lease).Scan(&owned)
-		done()
+		owned, err := w.renewLease(ctx, job, interval)
 
 		switch {
 		case err == nil && owned:
@@ -400,6 +447,21 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, 
 			}
 		}
 	}
+}
+
+// renewLease reports whether the attempt still owns the job. It does not ask
+// the database once the handler has completed the job.
+func (w *Worker) renewLease(ctx context.Context, job rawJob, timeout time.Duration) (owned bool, err error) {
+	job.completion.mu.Lock()
+	defer job.completion.mu.Unlock()
+	if job.completion.done {
+		return true, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err = w.pool.QueryRow(ctx, "SELECT conveyor.heartbeat($1, $2, $3)",
+		job.id, job.attempt, w.cfg.Lease).Scan(&owned)
+	return owned, err
 }
 
 // record stores the handler's result. It runs after the handler returned,

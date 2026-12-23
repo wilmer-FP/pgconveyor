@@ -152,7 +152,7 @@ G1 and G4 are tested in [`chaos/`](../chaos/chaos_test.go): four worker processe
 
 G7 is tested in [`chaos/restart_test.go`](../chaos/restart_test.go): two workers run 200 jobs while the server is restarted, once with `docker restart` and once by killing the container and starting it again, in a separate CI job. Every job must succeed, jobs must run after the restart, and each worker must be listening for notifications again, since polling alone would hide a listener that never reconnected.
 
-**Exactly-once effects.** When a handler's side effects are writes to the same PostgreSQL database, it can call `complete` in the same transaction as those writes. Either the writes and the completion commit together, or neither does and the job is retried. DermAI uses this: storing the analysis result and completing the job are one transaction. Effects outside the database (emails, HTTP calls) must be made idempotent by the handler, for example with the job id as an idempotency key.
+**Exactly-once effects.** When a handler's side effects are writes to the same PostgreSQL database, it can call `complete` in the same transaction as those writes (`Job.CompleteTx` in Go). Either the writes and the completion commit together, or neither does and the job is retried. DermAI uses this: storing the analysis result and completing the job are one transaction. Effects outside the database (emails, HTTP calls) must be made idempotent by the handler, for example with the job id as an idempotency key.
 
 ## 8. Go worker runtime
 

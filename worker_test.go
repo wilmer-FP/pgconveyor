@@ -482,6 +482,90 @@ func runWorker(t *testing.T, pool *pgxpool.Pool, handlers *pgconveyor.Handlers, 
 	return r
 }
 
+func TestCompleteTxCommitsWithTheHandlersWrites(t *testing.T) {
+	const lease = 600 * time.Millisecond
+	client, pool := newClient(t)
+	if _, err := pool.Exec(context.Background(), "CREATE TABLE results (job_id bigint, attempt int)"); err != nil {
+		t.Fatal(err)
+	}
+
+	var lost atomic.Bool
+	handlers := pgconveyor.NewHandlers()
+	pgconveyor.AddHandler(handlers, func(ctx context.Context, job *pgconveyor.Job[echoArgs]) error {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, "INSERT INTO results VALUES ($1, $2)", job.ID, job.Attempt); err != nil {
+			return err
+		}
+		if err := job.CompleteTx(ctx, tx); err != nil {
+			return err
+		}
+		if job.Attempt == 1 {
+			return pgconveyor.RetryIn(0, errors.New("rolls back the result and the completion"))
+		}
+		time.Sleep(lease + 200*time.Millisecond) // the row lock keeps the job
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		time.Sleep(lease + 200*time.Millisecond) // the job is finished, not lost
+		lost.Store(ctx.Err() != nil)
+		return nil
+	})
+	id := mustEnqueue(t, client, echoArgs{}, nil)
+
+	stop := startWorker(t, pool, handlers, pgconveyor.WorkerConfig{Lease: lease, PollInterval: 50 * time.Millisecond})
+	waitFor(t, 10*time.Second, "job to succeed", stateIs(t, pool, id, "succeeded"))
+	stop()
+
+	if lost.Load() {
+		t.Error("the handler's context was cancelled after it completed the job")
+	}
+	rows, err := pool.Query(context.Background(), "SELECT attempt FROM results")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := pgx.CollectRows(rows, pgx.RowTo[int])
+	if err != nil || !slices.Equal(attempts, []int{2}) {
+		t.Fatalf("results of attempts %v (%v), want only attempt 2", attempts, err)
+	}
+	if got := getJobRow(t, pool, id); got.Attempt != 2 || len(got.Errors) != 1 {
+		t.Fatalf("job = %+v, want success on attempt 2 after one recorded error", got)
+	}
+}
+
+func TestCompleteTxRejectsALostJob(t *testing.T) {
+	client, pool := newClient(t)
+	result := make(chan error, 1)
+	handlers := pgconveyor.NewHandlers()
+	pgconveyor.AddHandler(handlers, func(ctx context.Context, job *pgconveyor.Job[echoArgs]) error {
+		if _, err := pool.Exec(ctx, "SELECT conveyor.cancel($1)", job.ID); err != nil {
+			return err
+		}
+		return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+			err := job.CompleteTx(ctx, tx)
+			result <- err
+			return err
+		})
+	})
+	id := mustEnqueue(t, client, echoArgs{}, nil)
+	startWorker(t, pool, handlers, pgconveyor.WorkerConfig{})
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, pgconveyor.ErrJobLost) {
+			t.Fatalf("CompleteTx = %v, want ErrJobLost", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler did not run")
+	}
+	if got := getJobRow(t, pool, id); got.State != "cancelled" {
+		t.Fatalf("state = %s, want cancelled", got.State)
+	}
+}
+
 func TestShutdownLetsRunningJobsFinish(t *testing.T) {
 	client, pool := newClient(t)
 	const lease = 300 * time.Millisecond

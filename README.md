@@ -79,6 +79,7 @@ return worker.Run(ctx) // until a signal arrives and the worker has drained
 - A worker claims jobs in batches up to its concurrency and wakes on `NOTIFY`, polling every second in case a notification is missed.
 - Each running job heartbeats every third of its lease (default 30s). If the job is reclaimed, cancelled or its lease cannot be renewed, the handler's `ctx` is cancelled with `ErrJobLost` and its result is ignored.
 - Returning `nil` completes the job. An error retries it after `min(1h, 5s·2^(attempt−1))` scaled by a random factor in [0.5, 1); `pgconveyor.RetryIn(d, err)` chooses the delay and `pgconveyor.Cancel(err)` discards the job. A panic is recovered and recorded as a failure.
+- A handler whose results go to the same database can call `job.CompleteTx(ctx, tx)` right before `tx.Commit(ctx)`: the results and the completion commit together, or neither does and the job is retried.
 - Jobs of a kind with no handler are retried, so a later deploy can still run them; arguments that do not decode into the handler's type discard the job.
 - When `ctx` is cancelled the worker stops claiming and lets running jobs finish, still renewing their leases, for up to `ShutdownTimeout` (default 10s). Then it cancels the remaining handlers with `ErrWorkerStopped` and waits for them to return. Their attempts are not recorded as failures: the jobs are reclaimed once their leases expire. Under an orchestrator, keep `ShutdownTimeout` shorter than the time it allows before killing the process.
 

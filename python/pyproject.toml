@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pgconveyor"
+version = "0.1.0.dev0"
+description = "Python client for pgconveyor, a PostgreSQL-native job queue"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Wilmer Florez" }]
+keywords = ["postgresql", "job-queue", "background-jobs", "worker", "sqlalchemy"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
+]
+dependencies = ["psycopg>=3.2.4"]
+
+[project.urls]
+Source = "https://github.com/wilmer-FP/pgconveyor"
+Issues = "https://github.com/wilmer-FP/pgconveyor/issues"
+
+[dependency-groups]
+dev = [
+    "mypy==2.4.1",
+    "psycopg[binary]>=3.2.4",
+    "pytest>=9,<10",
+    "ruff==0.17.6",
+    "sqlalchemy>=2.0,<3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pgconveyor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "C4", "N", "PT", "RET", "RUF", "S", "SIM", "UP"]
+ignore = [
+    "N818", # exceptions are named for what happened, as in the Go client
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S106", "S603", "S608"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]

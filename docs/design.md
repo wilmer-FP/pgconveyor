@@ -1,6 +1,6 @@
 # pgconveyor — design for v0.1
 
-Status: **draft for review** · Last updated: 2026-12-07
+Status: **draft for review** · Last updated: 2026-12-23
 
 pgconveyor is a background job queue that lives in PostgreSQL. Its protocol is a set of SQL functions, so a Go service and a Python service enqueue and process jobs with the same semantics. Go is the reference implementation; a small Python client lets [DermAI](https://github.com/wilmer-FP/dermai) move image analysis out of the HTTP request.
 
@@ -162,6 +162,14 @@ G7 is tested in [`chaos/restart_test.go`](../chaos/restart_test.go): two workers
 - A panic in a handler is recovered and recorded as a failure.
 - Graceful shutdown: stop claiming, wait for in-flight jobs up to a timeout, then exit; unfinished jobs are reclaimed when their leases expire.
 - Handlers may return `pgconveyor.Cancel(err)` to discard without retrying and `pgconveyor.RetryIn(d, err)` to override the backoff.
+
+### Python worker
+
+The [Python package](../python/README.md) follows the same rules: the same defaults, backoff, heartbeat interval and treatment of failures. It differs where Python does ([ADR 0004](adr/0004-threads-and-two-connections-in-python.md)):
+
+- Handlers run in threads, which cannot be cancelled. A handler asks `job.interrupted` or calls `job.raise_if_interrupted()`.
+- Leases are renewed until the handler returns, even after the shutdown timeout, because a handler that ignores the interruption is still running.
+- `job.complete(db)` completes the job in the handler's transaction (section 7).
 
 ## 9. DermAI integration
 

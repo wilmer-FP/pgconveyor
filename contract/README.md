@@ -1,12 +1,13 @@
 # SQL contract vectors
 
-The protocol is defined by the SQL functions in `schema/migrations`. The files in `vectors/` describe how those functions must behave, as sequences of calls and expected results, in a format that does not depend on any client language. The Go tests in this directory run them now; the Python client runs the same files in milestone M5, so both clients are held to one definition.
+The protocol is defined by the SQL functions in `schema/migrations`. The files in `vectors/` describe how those functions must behave, as sequences of calls and expected results, in a format that does not depend on any client language. The Go tests in this directory and the [Python tests](../python/tests/test_contract.py) run the same files, so both clients are held to one definition.
 
 ## Running
 
 ```sh
 export PGCONVEYOR_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
 go test ./contract
+cd python && pytest tests/test_contract.py
 ```
 
 Each vector runs in a new database with every migration applied, connected as a role that can also read and write `conveyor.jobs` (needed by the harness steps below).
@@ -38,7 +39,7 @@ Results to match:
 
 ## Coverage
 
-Every function in the `conveyor` schema must be called by at least one vector; `TestVectorsCallEveryProtocolFunction` fails otherwise. The state transitions of design section 5 are covered by:
+Every function in the `conveyor` schema must be called by at least one vector; a test in each runner fails otherwise. The state transitions of design section 5 are covered by:
 
 | Transition | Vector file |
 |---|---|

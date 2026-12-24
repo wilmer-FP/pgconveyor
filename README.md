@@ -2,22 +2,50 @@
 
 Background jobs in PostgreSQL with tested delivery guarantees. The queue protocol is a set of SQL functions, so Go and Python services enqueue and process jobs with the same semantics, and a job can be enqueued in the same transaction as the data it refers to.
 
-> **Status: early development.** The schema, its migration runner and the SQL protocol (enqueue, claim, heartbeat, complete, fail, cancel) exist; so do the Go and Python clients and workers, with graceful shutdown. The CLI and metrics do not exist yet. The design is in [docs/design.md](docs/design.md); work is tracked in the issues and milestones of this repository.
+> **Status: 0.1.** The protocol, the Go and Python clients and their workers are complete and tested; [DermAI](https://github.com/wilmer-FP/dermai) runs its image analyses on them. The API may still change before 1.0. The command line and metrics are planned for 0.2.
 
 ## Why
 
-[DermAI](https://github.com/wilmer-FP/dermai) analyzes images inside the HTTP request that uploads them: a slow analysis holds the request, and a crash leaves the analysis stuck. pgconveyor moves that work to background workers without adding a second stateful system next to PostgreSQL.
+DermAI used to analyze each image inside the HTTP request: a slow analysis held the request, and a crash left the analysis stuck. pgconveyor moves that work to background workers without adding a second stateful system next to PostgreSQL.
 
-## Planned for v0.1
+## Features
 
 - Transactional enqueue, priorities, scheduled jobs and idempotency keys.
-- At-least-once execution with leases and fencing by attempt number.
+- At-least-once execution with leases, and fencing by attempt number so that a worker that comes back late cannot overwrite the result of its replacement.
+- Exactly-once effects for handlers that write to the same database, by completing the job in their transaction.
 - Retries with exponential backoff and jitter; discarded jobs keep every error.
-- Go worker runtime and `conveyorctl` CLI; thin Python client.
-- Prometheus metrics and structured logs.
-- A failure-injection suite for every documented guarantee, and reproducible benchmarks.
+- Workers for Go and Python with graceful shutdown.
 
-Details: [design](docs/design.md) · [ADR 0001: protocol in PostgreSQL](docs/adr/0001-protocol-in-postgresql-functions.md) · [ADR 0002: at-least-once with fencing](docs/adr/0002-at-least-once-with-attempt-fencing.md) · [ADR 0003: Go reference runtime](docs/adr/0003-go-as-reference-runtime.md) · [ADR 0004: threads in the Python worker](docs/adr/0004-threads-and-two-connections-in-python.md)
+## Guarantees
+
+Each guarantee has a test that injects the failure it covers. They run in CI against PostgreSQL 16 and 17, except the last, which uses 17.
+
+| Guarantee | How it is tested |
+|---|---|
+| No unfinished job is lost, and a job may repeat only after a crash | Workers killed with `SIGKILL` at random moments |
+| A job enqueued in a rolled-back transaction never runs | Roll back after enqueuing |
+| At most one worker can complete an attempt | Workers that outlive their lease; random concurrent calls |
+| Retries stop at the limit, and every error is kept | Handlers that always fail |
+| Unfinished jobs with the same idempotency key are not duplicated | Concurrent enqueues with one key |
+| The queue survives a database restart | PostgreSQL restarted, and killed, under load |
+
+Details in [section 7 of the design](docs/design.md#7-delivery-guarantees).
+
+## Performance
+
+On a desktop with a Ryzen 5 8500G and PostgreSQL 17 in Docker, one worker finishes 7,600 empty jobs per second with concurrency 64, an idle worker starts a job 2.8 ms (p50) after the enqueue call begins, and a million finished jobs in the table do not slow it down. Setup, ranges and how to repeat them: [docs/benchmarks.md](docs/benchmarks.md).
+
+## Installation
+
+Requires PostgreSQL 16 or 17, and Go 1.26 or Python 3.11 or later.
+
+```sh
+go get github.com/wilmer-FP/pgconveyor@v0.1.0
+```
+
+```sh
+pip install https://github.com/wilmer-FP/pgconveyor/releases/download/v0.1.0/pgconveyor-0.1.0-py3-none-any.whl
+```
 
 ## Enqueuing from Go
 
@@ -102,11 +130,26 @@ def analyze_image(job: pgconveyor.Job) -> None:
 pgconveyor.Worker(DATABASE_URL, {"dermai.analyze_image": analyze_image}, queue="analysis").run()
 ```
 
-It is not on PyPI yet. Install it from this repository:
+## Operating the queue
 
-```sh
-pip install "pgconveyor @ git+https://github.com/wilmer-FP/pgconveyor#subdirectory=python"
+Until `conveyorctl` exists, use SQL as the owner of the schema. Finished jobs stay in the table until you delete them.
+
+```sql
+-- how many jobs are in each state
+SELECT queue, state, count(*) FROM conveyor.jobs GROUP BY queue, state ORDER BY queue, state;
+
+-- the last jobs that were given up on, and why
+SELECT id, kind, args, errors FROM conveyor.jobs
+WHERE state = 'discarded' ORDER BY finished_at DESC LIMIT 20;
+
+-- cancel a job
+SELECT conveyor.cancel(42);
+
+-- delete jobs that finished more than 30 days ago
+DELETE FROM conveyor.jobs WHERE finished_at < now() - interval '30 days';
 ```
+
+To run a discarded job again, enqueue a new one with the same arguments.
 
 ## Development
 
@@ -137,6 +180,10 @@ go test -race -run TestWorkersSurviveDatabaseRestart -v ./chaos/
 The SQL contract is pinned down by language-neutral test vectors in [`contract/`](contract/README.md), which every client must pass. The Python package has [its own checks](python/README.md#development).
 
 Migrations live in `schema/migrations` as numbered SQL files, are embedded in the module and are applied by `migrate.Up`: in one transaction, under an advisory lock, recording a SHA-256 checksum of each file. An applied migration must never be edited; add a new one instead.
+
+The design and its reasons are in [docs/design.md](docs/design.md) and four decision records: [the protocol in PostgreSQL](docs/adr/0001-protocol-in-postgresql-functions.md), [at-least-once with fencing](docs/adr/0002-at-least-once-with-attempt-fencing.md), [Go as the reference runtime](docs/adr/0003-go-as-reference-runtime.md) and [threads in the Python worker](docs/adr/0004-threads-and-two-connections-in-python.md). Changes are listed in the [changelog](CHANGELOG.md).
+
+To release a version, set it in `python/pyproject.toml`, add its section to the changelog and push the tag `vX.Y.Z`; a workflow checks that they agree and publishes the release.
 
 ## Prior art
 

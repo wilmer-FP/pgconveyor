@@ -1,12 +1,12 @@
 # pgconveyor — design for v0.1
 
-Status: **draft for review** · Last updated: 2026-12-23
+Status: **implemented in v0.1.0, except the CLI and metrics (v0.2)** · Last updated: 2026-12-23
 
 pgconveyor is a background job queue that lives in PostgreSQL. Its protocol is a set of SQL functions, so a Go service and a Python service enqueue and process jobs with the same semantics. Go is the reference implementation; a small Python client lets [DermAI](https://github.com/wilmer-FP/dermai) move image analysis out of the HTTP request.
 
 ## 1. Problem
 
-DermAI analyzes an image inside the request that uploads it. The analysis takes from under a second (OpenCV heuristic) to several seconds (U-Net on CPU), so:
+When this design was written, DermAI analyzed an image inside the request that asked for it. The analysis takes from under a second (OpenCV heuristic) to several seconds (U-Net on CPU), so:
 
 - the request holds a server thread for the whole analysis, and slow analyses risk client timeouts;
 - if the process dies mid-analysis, the analysis stays `processing` forever: nothing retries it;
@@ -25,7 +25,7 @@ DermAI already runs PostgreSQL and already models analyses as `pending → proce
 5. **Scheduling and priority:** run no earlier than `run_at`; higher priority first within a queue.
 6. **Idempotency keys:** enqueueing the same key twice while the first job is unfinished returns the existing job.
 7. **Cancellation** of jobs that have not finished.
-8. **Observability:** Prometheus metrics and structured logs.
+8. **Observability:** structured logs. Prometheus metrics moved to v0.2.
 9. **Language-agnostic protocol:** any client that can call SQL functions gets the same behavior.
 10. **Documented, tested guarantees:** each guarantee above has an automated test that injects the failure it protects against.
 
@@ -33,7 +33,7 @@ DermAI already runs PostgreSQL and already models analyses as `pending → proce
 
 - *Exactly-once execution.* Not achievable in general; section 7 documents how handlers get exactly-once *effects* on the same database.
 - Recurring (cron) jobs, workflows or job dependencies.
-- A web dashboard (v0.1 ships a CLI).
+- A web dashboard. The CLI moved to v0.2.
 - Throughput beyond what a single PostgreSQL primary sustains; the benchmark documents where that limit is on a stated machine.
 
 ## 3. Prior art
@@ -66,10 +66,10 @@ pgconveyor does not aim to replace them. What it does differently:
 |---|---|---|
 | `schema/` | SQL | Table, indexes, functions, versioned migrations |
 | `pgconveyor` (module root) | Go | Client (enqueue, enqueue in a transaction) and worker runtime |
-| `cmd/conveyorctl` | Go | Migrations, inspection, manual retry/cancel, pruning, metrics endpoint |
+| `cmd/conveyorctl` (v0.2) | Go | Migrations, inspection, manual retry/cancel, pruning, metrics endpoint |
 | `python/` | Python | Thin client: enqueue in a SQLAlchemy session; worker loop |
 
-There is no required background daemon: an expired lease is reclaimed by the next `claim()` (section 6), so correctness does not depend on a separate process being alive. Pruning old jobs and exporting metrics are operational tasks run by `conveyorctl`.
+There is no required background daemon: an expired lease is reclaimed by the next `claim()` (section 6), so correctness does not depend on a separate process being alive. Pruning old jobs and exporting metrics are operational tasks for `conveyorctl`; until it exists, the [README](../README.md#operating-the-queue) gives the SQL.
 
 ## 5. Data model
 
@@ -175,9 +175,9 @@ The [Python package](../python/README.md) follows the same rules: the same defau
 
 1. The endpoint that requests an analysis (`POST /api/v1/images/{id}/analyses`) inserts it as `pending` and enqueues `dermai.analyze_image` in the same transaction; it returns `202 Accepted` with the analysis id.
 2. A new `python -m app.worker` process claims jobs, sets the analysis to `processing`, runs the existing pipeline, then stores the result and completes the job in one transaction.
-3. A failure marks the job for retry; after the last attempt the analysis becomes `failed` with the last error.
-4. The frontend already shows the analysis status; it will poll the analysis until the status is final (it does not poll today).
-5. Browser-only mode is unchanged: it has no server.
+3. An unexpected error retries the job. After three runs the analysis becomes `failed`; the job has a fourth attempt that only records the failure, for the case in which the worker died in all three. An image that cannot be analyzed fails at once.
+4. The frontend polls the analysis until its status is final.
+5. Browser-only mode is unchanged: it has no server. The SQLite demo image has no queue: the API runs the analysis after responding.
 
 ## 10. Testing strategy
 
@@ -196,15 +196,13 @@ CI runs the existing tests on each push. The restart test runs in its own job be
 
 ## 11. Benchmarks
 
-No figure is published without the script, the commit and the machine that produced it. The `bench/` directory will measure:
-
-- jobs per second (enqueue, claim, complete) for 1–64 workers;
-- latency from enqueue to start: p50, p95, p99, with and without `NOTIFY`;
-- the effect of a large number of finished jobs on claim latency.
+No figure is published without the script, the commit and the machine that produced it. The benchmarks in [`bench/`](../bench/) measure throughput with concurrency 1, 8 and 64, enqueuing, the latency from enqueue to start, and the effect of finished jobs. Results: [benchmarks.md](benchmarks.md).
 
 ## 12. Observability
 
-Metrics (Prometheus): `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_total{state}`, `conveyor_job_duration_seconds` (histogram), `conveyor_jobs{queue,state}` (gauge), `conveyor_oldest_available_job_age_seconds`, `conveyor_lease_lost_total`. Logs: structured JSON (`log/slog`) with job id, kind, attempt and worker id.
+Planned for v0.2. Metrics (Prometheus): `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_total{state}`, `conveyor_job_duration_seconds` (histogram), `conveyor_jobs{queue,state}` (gauge), `conveyor_oldest_available_job_age_seconds`, `conveyor_lease_lost_total`.
+
+Both workers already log each failure, lost job and interruption with the job id, kind and attempt: through `log/slog` in Go and `logging` in Python.
 
 ## 13. Security
 
@@ -218,12 +216,15 @@ Metrics (Prometheus): `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_to
 |---|---|---|
 | M1 · Protocol | Schema, functions, migrations, contract tests | G2, G3, G6 pass against PostgreSQL 16 and 17 |
 | M2 · Go runtime | Client, worker, heartbeats, shutdown, backoff | Integration and race tests pass |
-| M3 · Operations | `conveyorctl` (migrate, inspect, retry, cancel, prune), metrics | Usable without writing SQL |
 | M4 · Guarantees | Failure-injection suite, property tests, benchmarks | G1–G7 pass; benchmark report committed |
 | M5 · Python and DermAI | Python client; DermAI enqueues and processes in the background | DermAI CI green with a worker process; release `v0.1.0` |
+| M3 · Operations (v0.2) | `conveyorctl` (migrate, inspect, retry, cancel, prune), metrics | Usable without writing SQL |
+
+M3 moved after the first release: DermAI, the first user, needs neither the CLI nor the metrics.
 
 ## 15. Open questions
 
-- Partition or archive finished jobs once the table is large, or is pruning enough for v0.1?
+- Partition or archive finished jobs once the table is large, or is pruning enough?
 - Should `claim` support several queues in one call?
-- Name: "Conveyor" is already a job queue for Deno/Node; keep `pgconveyor` or rename before the first release?
+
+Resolved: the name stays `pgconveyor`. "Conveyor" is also a job queue for Deno and Node, but the prefix tells them apart, and the name was free on PyPI when v0.1.0 was released.

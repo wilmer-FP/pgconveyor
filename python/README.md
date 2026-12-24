@@ -4,6 +4,10 @@ Client and worker for [pgconveyor](https://github.com/wilmer-FP/pgconveyor), a j
 
 Requires Python 3.11 or later, PostgreSQL 16 or 17 and [psycopg 3](https://www.psycopg.org/). SQLAlchemy is optional.
 
+```sh
+pip install https://github.com/wilmer-FP/pgconveyor/releases/download/v0.1.0/pgconveyor-0.1.0-py3-none-any.whl
+```
+
 ## Install the schema
 
 Run once per deploy. It is safe to run from several processes at once, and it does nothing if the schema is current.

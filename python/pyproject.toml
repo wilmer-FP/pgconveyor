@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pgconveyor"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Python client and worker for pgconveyor, a PostgreSQL-native job queue"
 readme = "README.md"
 license = "MIT"

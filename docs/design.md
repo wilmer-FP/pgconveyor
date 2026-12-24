@@ -190,6 +190,8 @@ The [Python package](../python/README.md) follows the same rules: the same defau
 | Failure injection | Worker processes killed with `SIGKILL`; the PostgreSQL container restarted or killed with the Docker CLI | G1, G4, G7 |
 | Race | `go test -race` | No data races in the runtime |
 
+The property tests in [`property/`](../property/) come in two forms. One makes random calls against PostgreSQL and against a small in-memory model of the queue, and compares every result and the whole table after each call. The other has eight callers make random calls at once, some with attempts they have already lost, while a trigger records every change; then it checks that the changes follow the state machine of section 5 and agree with what each caller was told. The seed is logged, and `PGCONVEYOR_PROPERTY_SEED` repeats it. The sequence of the first form is then the same; the interleaving of the second is not.
+
 CI runs the existing tests on each push. The restart test runs in its own job because it needs a PostgreSQL container it can restart; without `PGCONVEYOR_TEST_PG_RESTART` it is skipped. Network latency and partial connection failures are not tested yet.
 
 ## 11. Benchmarks

@@ -1,6 +1,6 @@
-# pgconveyor — design for v0.1
+# pgconveyor — design
 
-Status: **implemented in v0.1.0, except the CLI and metrics (v0.2)** · Last updated: 2026-12-23
+Status: **implemented, except the metrics of the workers (section 12)** · Last updated: 2026-12-30
 
 pgconveyor is a background job queue that lives in PostgreSQL. Its protocol is a set of SQL functions, so a Go service and a Python service enqueue and process jobs with the same semantics. Go is the reference implementation; a small Python client lets [DermAI](https://github.com/wilmer-FP/dermai) move image analysis out of the HTTP request.
 
@@ -25,7 +25,7 @@ DermAI already runs PostgreSQL and already models analyses as `pending → proce
 5. **Scheduling and priority:** run no earlier than `run_at`; higher priority first within a queue.
 6. **Idempotency keys:** enqueueing the same key twice while the first job is unfinished returns the existing job.
 7. **Cancellation** of jobs that have not finished.
-8. **Observability:** structured logs. Prometheus metrics moved to v0.2.
+8. **Observability:** logs. Prometheus metrics moved to v0.2.
 9. **Language-agnostic protocol:** any client that can call SQL functions gets the same behavior.
 10. **Documented, tested guarantees:** each guarantee above has an automated test that injects the failure it protects against.
 
@@ -55,8 +55,8 @@ pgconveyor does not aim to replace them. What it does differently:
 │ + enqueue, same tx   │              │  · jobs table             │ heartbeat() │  runs the analysis     │
 └──────────────────────┘              │  · enqueue / claim /      │ complete()  └───────────────────────┘
                                       │    heartbeat / complete / │ fail()      ┌───────────────────────┐
- conveyorctl (Go CLI)                 │    fail / cancel          │ ◀────────── │ Go worker (SDK)       │
-  migrate · enqueue · inspect ──────▶ │  · NOTIFY on enqueue      │             │  reference runtime    │
+ conveyorctl (Rust CLI)               │    fail / cancel / retry  │ ◀────────── │ Go worker (SDK)       │
+  migrate · stats · list · show ────▶ │  · NOTIFY on enqueue      │             │  reference runtime    │
   retry · cancel · prune              └───────────────────────────┘             └───────────────────────┘
                                                    ▲  metrics (queue depth, ages)
                                        conveyorctl serve-metrics ── Prometheus
@@ -66,10 +66,10 @@ pgconveyor does not aim to replace them. What it does differently:
 |---|---|---|
 | `schema/` | SQL | Table, indexes, functions, versioned migrations |
 | `pgconveyor` (module root) | Go | Client (enqueue, enqueue in a transaction) and worker runtime |
-| `cmd/conveyorctl` (v0.2) | Go | Migrations, inspection, manual retry/cancel, pruning, metrics endpoint |
+| `conveyorctl/` (v0.2) | Rust | Migrations, inspection, manual retry/cancel, pruning, metrics endpoint ([ADR 0005](adr/0005-conveyorctl-in-rust.md)) |
 | `python/` | Python | Thin client: enqueue in a SQLAlchemy session; worker loop |
 
-There is no required background daemon: an expired lease is reclaimed by the next `claim()` (section 6), so correctness does not depend on a separate process being alive. Pruning old jobs and exporting metrics are operational tasks for `conveyorctl`; until it exists, the [README](../README.md#operating-the-queue) gives the SQL.
+There is no required background daemon: an expired lease is reclaimed by the next `claim()` (section 6), so correctness does not depend on a separate process being alive. Pruning old jobs and exporting metrics are operational tasks for `conveyorctl`.
 
 ## 5. Data model
 
@@ -112,7 +112,7 @@ State machine:
                  │  └── lease expired → reclaimed by the next claim (attempt += 1),
                  │      or discarded by it if no attempts are left
                  │
-                 └── fail, no attempts left ──▶ discarded
+                 └── fail, no attempts left ──▶ discarded ── retry ──▶ available (max_attempts raised)
 ```
 
 ## 6. Protocol
@@ -127,8 +127,9 @@ All functions live in the `conveyor` schema. Workers are granted `EXECUTE` on th
 | `complete(id, attempt) → bool` | Marks `succeeded` only if still `running` with this `attempt`. Can run inside the handler's own transaction (section 7). |
 | `fail(id, attempt, message, retry_in, discard) → state` | Appends the error, truncated to 2000 characters. If attempts remain and `discard` is false: `available` with `run_at = now() + retry_in`, notifying the queue when the retry is immediate. Otherwise `discarded`. Returns the new state, or NULL when the attempt is stale. |
 | `cancel(id) → bool` | Moves `available` or `running` jobs to `cancelled`; a running worker sees it at its next heartbeat. |
+| `retry(id, attempts) → bool` | For operators, so workers are not granted it. Moves a `discarded` job back to `available`, due at once, and notifies the queue. `attempt` keeps counting and `max_attempts` is raised to allow at least `attempts` more (1 by default). Fails with `unique_violation` if an unfinished job has taken the idempotency key. |
 
-**Fencing.** `attempt` is the fencing token. A worker that paused (GC, network partition) longer than its lease still holds the old attempt number; by then another worker has claimed the job with `attempt + 1`, so the first worker's `heartbeat`, `complete` and `fail` calls are no-ops that return `false`.
+**Fencing.** `attempt` is the fencing token. A worker that paused (GC, network partition) longer than its lease still holds the old attempt number; by then another worker has claimed the job with `attempt + 1`, so the first worker's `heartbeat`, `complete` and `fail` calls are no-ops that return `false`. For the same reason `retry` never sets `attempt` back: a worker that stalled during attempt 1 would own the job again when somebody else ran the new attempt 1.
 
 **Waking workers.** Workers `LISTEN` for their queue and also poll at a fixed interval, because notifications are lost across reconnects and are unavailable behind PgBouncer in transaction mode. Polling is the correctness path; `NOTIFY` only reduces latency.
 
@@ -186,7 +187,8 @@ The [Python package](../python/README.md) follows the same rules: the same defau
 | Unit | `go test`, pytest | Backoff, argument encoding, option validation |
 | SQL contract | Same test vectors run from Go and from Python | Both clients get identical behavior from the functions |
 | Integration | PostgreSQL 16 and 17 from `PGCONVEYOR_TEST_DATABASE_URL` (service containers in CI); one throwaway database per test | Functions, migrations, `LISTEN/NOTIFY`, idempotency under concurrency |
-| Property | Random interleavings of enqueue, claim, heartbeat, complete, fail, cancel and lease expiry | Invariants: no lost job, one owner per attempt, terminal states are final |
+| Property | Random interleavings of enqueue, claim, heartbeat, complete, fail, cancel, retry and lease expiry | Invariants: no lost job, one owner per attempt, terminal states are final except for `retry` |
+| Command line | `cargo test`: the `conveyorctl` binary run against PostgreSQL | What an operator sees, including errors and exit codes |
 | Failure injection | Worker processes killed with `SIGKILL`; the PostgreSQL container restarted or killed with the Docker CLI | G1, G4, G7 |
 | Race | `go test -race` | No data races in the runtime |
 
@@ -200,13 +202,24 @@ No figure is published without the script, the commit and the machine that produ
 
 ## 12. Observability
 
-Planned for v0.2. Metrics (Prometheus): `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_total{state}`, `conveyor_job_duration_seconds` (histogram), `conveyor_jobs{queue,state}` (gauge), `conveyor_oldest_available_job_age_seconds`, `conveyor_lease_lost_total`.
+`conveyorctl serve-metrics` exports what the database knows, in the Prometheus text format:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `conveyor_jobs{queue, state}` | gauge | Jobs in the table |
+| `conveyor_oldest_available_job_age_seconds{queue}` | gauge | How long the job that has waited the most has been ready to run; 0 when none is |
+
+An alert on the second says that workers are not keeping up, or not running. Each scrape counts the whole table: 0.14 s with a million finished jobs, on two cores of a cloud machine, so prune old jobs and do not scrape every second.
+
+What only the workers know is **not exported yet**: `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_total{state}`, `conveyor_job_duration_seconds` (histogram) and `conveyor_lease_lost_total`.
 
 Both workers already log each failure, lost job and interruption with the job id, kind and attempt: through `log/slog` in Go and `logging` in Python.
 
 ## 13. Security
 
-- Functions in a dedicated schema; a `conveyor_worker` role with `EXECUTE` only.
+- Functions in a dedicated schema; a `conveyor_worker` role with `EXECUTE` only, and not on `retry`.
+- `conveyorctl` needs the role that owns the schema. It escapes control characters in whatever comes from a job, because the producer of a job chooses them and the operator's terminal would act on them.
+- The metrics endpoint has no authentication, so it listens on `127.0.0.1` by default, and its errors do not mention the database.
 - `args` is untrusted input: handlers validate it; nothing in it is interpolated into SQL.
 - No secrets in `args`; errors are truncated before storage to avoid leaking large payloads.
 

@@ -1,6 +1,6 @@
 # ADR 0003 — Go for the reference runtime and the CLI
 
-Status: accepted · 2026-12-07
+Status: accepted · 2026-12-07 · `conveyorctl` is written in Rust instead, see [ADR 0005](0005-conveyorctl-in-rust.md)
 
 ## Context
 

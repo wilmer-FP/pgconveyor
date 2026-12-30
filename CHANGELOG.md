@@ -4,13 +4,19 @@ Notable changes to pgconveyor. The format follows [Keep a Changelog](https://kee
 
 The Go module, the Python package and `conveyorctl` share one version.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-30
 
 ### Added
 
 - **`conveyorctl`**, a command line written in Rust: `migrate`, `stats`, `list`, `show`, `retry`, `cancel` and `prune`, with `--json` for scripts. Releases include it for Linux, macOS and Windows.
 - **Queue metrics** for Prometheus, with `conveyorctl serve-metrics`: jobs by queue and state, and how long the oldest one has waited.
+- **Worker metrics** for Prometheus, the same in Go (package `metrics`) and Python (the extra `pgconveyor[prometheus]`): attempts by outcome, and how long handlers take. Both use the new `OnAttempt` / `on_attempt` option, which is called after each attempt.
+- `ErrNoHandler` in Go and `NoHandler` in Python, to recognize jobs whose kind has no handler.
 - `conveyor.retry`, a function that makes a discarded job available again. It comes in migration 6: clients of version 0.1.0 keep working with a database that has it, but their `migrate` refuses it as unknown.
+
+### Changed
+
+- Log records about a job have the same fields in both languages: `queue`, `worker_id`, `job_id`, `kind` and `attempt`. In Go, durations are logged in seconds (`retry_in_seconds` instead of `retry_in`), and `job failed` became `job failed and will be retried` or `job failed and was discarded`.
 
 ## [0.1.0] - 2026-12-23
 
@@ -30,4 +36,5 @@ First release.
 - The `conveyorctl` command line and Prometheus metrics, planned for 0.2.
 - Recurring jobs, workflows and a web dashboard, which are not planned.
 
+[0.2.0]: https://github.com/wilmer-FP/pgconveyor/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wilmer-FP/pgconveyor/releases/tag/v0.1.0

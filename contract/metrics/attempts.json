@@ -1,0 +1,8 @@
+[
+  {"queue": "analysis", "kind": "dermai.analyze_image", "outcome": "succeeded", "duration_seconds": 0.5},
+  {"queue": "analysis", "kind": "dermai.analyze_image", "outcome": "succeeded", "duration_seconds": 2},
+  {"queue": "analysis", "kind": "dermai.analyze_image", "outcome": "retried", "duration_seconds": 0.25},
+  {"queue": "analysis", "kind": "dermai.analyze_image", "outcome": "lost", "duration_seconds": 45},
+  {"queue": "analysis", "kind": "made.up.1", "outcome": "retried", "duration_seconds": 0, "no_handler": true},
+  {"queue": "analysis", "kind": "made.up.2", "outcome": "discarded", "duration_seconds": 0, "no_handler": true}
+]

@@ -1,0 +1,35 @@
+# HELP conveyor_job_attempts_total Attempts at jobs that have ended, by outcome.
+# TYPE conveyor_job_attempts_total counter
+conveyor_job_attempts_total{kind="(unregistered)",outcome="discarded",queue="analysis"} 1
+conveyor_job_attempts_total{kind="(unregistered)",outcome="retried",queue="analysis"} 1
+conveyor_job_attempts_total{kind="dermai.analyze_image",outcome="lost",queue="analysis"} 1
+conveyor_job_attempts_total{kind="dermai.analyze_image",outcome="retried",queue="analysis"} 1
+conveyor_job_attempts_total{kind="dermai.analyze_image",outcome="succeeded",queue="analysis"} 2
+# HELP conveyor_job_duration_seconds Time that handlers took, whatever the outcome.
+# TYPE conveyor_job_duration_seconds histogram
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="0.01"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="0.05"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="0.25"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="1"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="5"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="15"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="60"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="300"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="900"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="3600"} 2
+conveyor_job_duration_seconds_bucket{kind="(unregistered)",queue="analysis",le="+Inf"} 2
+conveyor_job_duration_seconds_sum{kind="(unregistered)",queue="analysis"} 0
+conveyor_job_duration_seconds_count{kind="(unregistered)",queue="analysis"} 2
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="0.01"} 0
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="0.05"} 0
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="0.25"} 1
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="1"} 2
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="5"} 3
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="15"} 3
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="60"} 4
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="300"} 4
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="900"} 4
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="3600"} 4
+conveyor_job_duration_seconds_bucket{kind="dermai.analyze_image",queue="analysis",le="+Inf"} 4
+conveyor_job_duration_seconds_sum{kind="dermai.analyze_image",queue="analysis"} 47.75
+conveyor_job_duration_seconds_count{kind="dermai.analyze_image",queue="analysis"} 4

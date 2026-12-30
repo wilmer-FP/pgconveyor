@@ -17,6 +17,10 @@ var ErrJobLost = errors.New("pgconveyor: job lost")
 // expires.
 var ErrWorkerStopped = errors.New("pgconveyor: worker stopped")
 
+// ErrNoHandler is wrapped by the failure of a job whose kind has no handler in
+// the worker that claimed it.
+var ErrNoHandler = errors.New("no handler registered")
+
 type cancelError struct{ err error }
 
 func (e *cancelError) Error() string {

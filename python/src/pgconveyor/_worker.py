@@ -21,8 +21,9 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 
 from pgconveyor import _protocol
+from pgconveyor._attempt import Attempt, Outcome
 from pgconveyor._client import DEFAULT_QUEUE, is_queue_name
-from pgconveyor._errors import Cancel, RetryIn
+from pgconveyor._errors import Cancel, JobLost, NoHandler, RetryIn
 from pgconveyor._job import Job
 
 Handler = Callable[[Job], object]
@@ -48,6 +49,13 @@ class Worker:
     ``handlers`` maps each kind to the function that runs it. Returning completes the job; an
     exception retries it with exponential backoff, or as RetryIn and Cancel say. A job whose kind
     has no handler is retried, so that a later deploy can still run it.
+
+    ``on_attempt`` is called after each attempt, once its result has been recorded. Several threads
+    call it at once, and a slow call takes up one of the ``concurrency`` slots. pgconveyor.prometheus
+    provides one that exports metrics.
+
+    Everything is logged to the logger "pgconveyor". Records about a job have the extra attributes
+    queue, worker_id, job_id, kind and attempt.
     """
 
     def __init__(
@@ -62,6 +70,7 @@ class Worker:
         poll_interval: float = 1.0,
         shutdown_timeout: float = 10.0,
         worker_id: str | None = None,
+        on_attempt: Callable[[Attempt], object] | None = None,
     ) -> None:
         if not is_queue_name(queue):
             raise ValueError(f"invalid queue {queue!r}")
@@ -86,6 +95,7 @@ class Worker:
         self.queue = queue
         self.worker_id = worker_id or _default_worker_id()
         self._handlers = dict(handlers)
+        self._on_attempt = on_attempt
         self._concurrency = concurrency
         self._batch_size = batch_size
         self._lease = lease
@@ -178,7 +188,7 @@ class Worker:
     def _interrupt_jobs(self) -> None:
         with self._running_lock:
             for job in self._running:
-                logger.warning("shutdown timeout reached; interrupting job %d (%s)", job.id, job.kind)
+                self._log(job).warning("shutdown timeout reached; interrupting job %d (%s)", job.id, job.kind)
                 job._stopped = True
 
     def _sleep(self, timeout: float) -> None:
@@ -220,7 +230,7 @@ class Worker:
                 try:
                     self._renew_lease(job)
                 except psycopg.errors.LockNotAvailable:
-                    logger.warning("heartbeat of job %d skipped: its row is locked", job.id)
+                    self._log(job).warning("heartbeat of job %d skipped: its row is locked", job.id)
                 except psycopg.Error as error:
                     logger.warning("heartbeats failed: %s", error)
                     break
@@ -236,47 +246,77 @@ class Worker:
                 job._lease_ends = lease_ends
             else:
                 job._lost = True
-                logger.warning("job %d (%s) was lost during attempt %d", job.id, job.kind, job.attempt)
+                self._log(job).warning(
+                    "job %d (%s) was lost during attempt %d", job.id, job.kind, job.attempt
+                )
 
     # Running jobs. These methods run in the executor's threads.
 
     def _run_job(self, job: Job) -> None:
         try:
+            started = time.monotonic()
             error = self._handle(job)
+            duration = time.monotonic() - started
             with job._lock:
                 job._returned = True
-            self._record(job, error)
-        except Exception:
-            logger.exception("result of job %d (%s) was not recorded", job.id, job.kind)
+            try:
+                outcome = self._record(job, error)
+            except Exception:
+                self._log(job).exception("result of job %d (%s) was not recorded", job.id, job.kind)
+                outcome = Outcome.LOST
+            self._report(job, outcome, duration, error)
         finally:
             with self._running_lock:
                 self._running.discard(job)
             self._wake_up()
 
+    def _report(self, job: Job, outcome: Outcome, duration: float, error: BaseException | None) -> None:
+        if self._on_attempt is None:
+            return
+        try:
+            self._on_attempt(Attempt(job.id, self.queue, job.kind, job.attempt, outcome, duration, error))
+        except Exception:
+            self._log(job).exception("on_attempt failed for job %d (%s)", job.id, job.kind)
+
+    def _log(self, job: Job) -> "logging.LoggerAdapter[logging.Logger]":
+        return logging.LoggerAdapter(
+            logger,
+            {
+                "queue": self.queue,
+                "worker_id": self.worker_id,
+                "job_id": job.id,
+                "kind": job.kind,
+                "attempt": job.attempt,
+            },
+        )
+
     def _handle(self, job: Job) -> BaseException | None:
         handler = self._handlers.get(job.kind)
         if handler is None:
-            return _NoHandler(f'no handler registered for kind "{job.kind}"')
+            return NoHandler(f'no handler registered for kind "{job.kind}"')
         try:
             handler(job)
         except BaseException as error:  # SystemExit must not end the thread silently either
             return error
         return None
 
-    def _record(self, job: Job, error: BaseException | None) -> None:
+    def _record(self, job: Job, error: BaseException | None) -> Outcome:
+        log = self._log(job)
         if error is None:
             # A success is always recorded: fencing rejects it if the job was lost.
             if not job._completed and not self._until_connected(
                 lambda db: _protocol.complete(db, job.id, job.attempt)
             ):
-                logger.warning("job %d (%s) was lost before it could be completed", job.id, job.kind)
-            return
+                log.warning("job %d (%s) was lost before it could be completed", job.id, job.kind)
+                return Outcome.LOST
+            log.debug("job %d (%s) succeeded", job.id, job.kind)
+            return Outcome.SUCCEEDED
 
         # A failure after an interruption is usually the interruption itself. Recording it would
         # spend a retry, or discard a job on its last attempt; fencing or lease expiry handle it.
         if cause := job._interruption():
-            logger.info("job %d (%s) interrupted: %s", job.id, job.kind, cause)
-            return
+            log.info("job %d (%s) interrupted: %s", job.id, job.kind, cause)
+            return Outcome.LOST if isinstance(cause, JobLost) else Outcome.INTERRUPTED
 
         message, retry_in, discard = _failure(error, job.attempt)
         state = self._until_connected(
@@ -285,13 +325,14 @@ class Worker:
             )
         )
         if state is None:
-            logger.warning("job %d (%s) failed but was no longer running", job.id, job.kind, exc_info=error)
-            return
-        logger.warning(
+            log.warning("job %d (%s) failed but was no longer running", job.id, job.kind, exc_info=error)
+            return Outcome.LOST
+        log.warning(
             "job %d (%s) failed on attempt %d of %d and is now %s",
             *(job.id, job.kind, job.attempt, job.max_attempts, state),
             exc_info=error,
         )
+        return Outcome.DISCARDED if state == "discarded" else Outcome.RETRIED
 
     def _until_connected(self, call: Callable[[psycopg.Connection[Any]], T]) -> T:
         """Run call, retrying for up to a lease while the database is unreachable."""
@@ -311,10 +352,6 @@ class Worker:
             "SELECT set_config('lock_timeout', %s, false)", [f"{int(self._lease * 1000 / 3)}ms"]
         )
         return connection
-
-
-class _NoHandler(Exception):
-    pass
 
 
 class _ControlConnection:
@@ -347,7 +384,7 @@ def _failure(error: BaseException, attempt: int) -> tuple[str, float, bool]:
         return _storable(str(error) or "cancelled by handler"), 0.0, True
     if isinstance(error, RetryIn):
         return _storable(str(error)), error.delay, False
-    if isinstance(error, _NoHandler):
+    if isinstance(error, NoHandler):
         return _storable(str(error)), backoff(attempt), False
     text = str(error)
     name = type(error).__name__

@@ -1,5 +1,6 @@
 """Python client and worker for pgconveyor, a PostgreSQL-native job queue."""
 
+from pgconveyor._attempt import Attempt, Outcome
 from pgconveyor._client import DEFAULT_QUEUE, cancel, enqueue
 from pgconveyor._errors import (
     Cancel,
@@ -7,6 +8,7 @@ from pgconveyor._errors import (
     JobInterrupted,
     JobLost,
     MigrationError,
+    NoHandler,
     RetryIn,
     WorkerStopped,
 )
@@ -17,6 +19,7 @@ from pgconveyor._worker import Handler, Worker
 
 __all__ = [
     "DEFAULT_QUEUE",
+    "Attempt",
     "Cancel",
     "Database",
     "Handler",
@@ -25,6 +28,8 @@ __all__ = [
     "JobInterrupted",
     "JobLost",
     "MigrationError",
+    "NoHandler",
+    "Outcome",
     "RetryIn",
     "Worker",
     "WorkerStopped",

@@ -9,6 +9,10 @@ class MigrationError(RuntimeError):
     """The database does not match the migrations packaged with this version."""
 
 
+class NoHandler(Exception):
+    """The worker that claimed the job has no handler for its kind."""
+
+
 class Cancel(Exception):
     """Raised by a handler to discard the job without retrying it.
 

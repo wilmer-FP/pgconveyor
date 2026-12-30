@@ -1,0 +1,90 @@
+{
+  "vectors": [
+    {
+      "description": "a job that used all its attempts gets one more and keeps its errors",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 1}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "first"}, "expect": "discarded"},
+        {"call": "retry", "args": {"job_id": "$a"}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "available", "attempt": 1, "max_attempts": 2, "errors": ["first"]}},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 2, "message": "second"}, "expect": "discarded"},
+        {"assert_job": {"job": "$a", "state": "discarded", "errors": ["first", "second"]}}
+      ]
+    },
+    {
+      "description": "a worker that held an earlier attempt does not own the retried job",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 1}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "stalled", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"expire_lease": "$a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 1, "lease_seconds": 30}, "expect": []},
+        {"assert_job": {"job": "$a", "state": "discarded"}},
+        {"call": "retry", "args": {"job_id": "$a"}, "expect": true},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w2", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]},
+        {"call": "heartbeat", "args": {"job_id": "$a", "attempt": 1, "lease_seconds": 30}, "expect": false},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 1}, "expect": false},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 2}, "expect": true}
+      ]
+    },
+    {
+      "description": "a job discarded before its limit keeps the attempts it had left",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 5}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "x", "discard": true}, "expect": "discarded"},
+        {"call": "retry", "args": {"job_id": "$a", "attempts": 2}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "available", "attempt": 1, "max_attempts": 5}}
+      ]
+    },
+    {
+      "description": "the number of further attempts can be chosen, and null means one",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 1}, "bind": "a"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 1, "message": "x"}, "expect": "discarded"},
+        {"call": "retry", "args": {"job_id": "$a", "attempts": 0}, "expect_error": "22023"},
+        {"assert_job": {"job": "$a", "state": "discarded", "max_attempts": 1}},
+        {"call": "retry", "args": {"job_id": "$a", "attempts": 3}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "available", "max_attempts": 4}},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 2}]},
+        {"call": "fail", "args": {"job_id": "$a", "attempt": 2, "message": "x", "discard": true}, "expect": "discarded"},
+        {"call": "retry", "args": {"job_id": "$a", "attempts": null}, "expect": true},
+        {"assert_job": {"job": "$a", "state": "available", "max_attempts": 4}}
+      ]
+    },
+    {
+      "description": "only discarded jobs are retried",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "a"},
+        {"call": "retry", "args": {"job_id": "$a"}, "expect": false},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$a", "attempt": 1}]},
+        {"call": "retry", "args": {"job_id": "$a"}, "expect": false},
+        {"assert_job": {"job": "$a", "state": "running", "attempt": 1}},
+        {"call": "complete", "args": {"job_id": "$a", "attempt": 1}, "expect": true},
+        {"call": "retry", "args": {"job_id": "$a"}, "expect": false},
+        {"assert_job": {"job": "$a", "state": "succeeded"}},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k"}, "bind": "b"},
+        {"call": "cancel", "args": {"job_id": "$b"}, "expect": true},
+        {"call": "retry", "args": {"job_id": "$b"}, "expect": false},
+        {"assert_job": {"job": "$b", "state": "cancelled"}},
+        {"call": "retry", "args": {"job_id": 999999}, "expect": false}
+      ]
+    },
+    {
+      "description": "a job is not retried while another holds its idempotency key",
+      "steps": [
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "max_attempts": 1, "idempotency_key": "once"}, "bind": "old"},
+        {"call": "claim", "args": {"queue": "q", "worker_id": "w1", "batch_size": 1, "lease_seconds": 30}, "expect": [{"id": "$old", "attempt": 1}]},
+        {"call": "fail", "args": {"job_id": "$old", "attempt": 1, "message": "x"}, "expect": "discarded"},
+        {"call": "enqueue", "args": {"queue": "q", "kind": "k", "idempotency_key": "once"}, "bind": "new"},
+        {"call": "retry", "args": {"job_id": "$old"}, "expect_error": "23505"},
+        {"assert_job": {"job": "$old", "state": "discarded", "max_attempts": 1}},
+        {"call": "cancel", "args": {"job_id": "$new"}, "expect": true},
+        {"call": "retry", "args": {"job_id": "$old"}, "expect": true},
+        {"assert_job": {"job": "$old", "state": "available"}}
+      ]
+    }
+  ]
+}

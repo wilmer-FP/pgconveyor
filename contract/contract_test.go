@@ -88,6 +88,10 @@ var functions = map[string]map[string]param{
 	"cancel": {
 		"job_id": {"job_id", "%s::bigint"},
 	},
+	"retry": {
+		"job_id":   {"job_id", "%s::bigint"},
+		"attempts": {"attempts", "%s::integer"},
+	},
 }
 
 func TestContractVectors(t *testing.T) {
@@ -285,7 +289,7 @@ func call(ctx context.Context, conn *pgx.Conn, s step, bound map[string]int64) (
 	switch s.Call {
 	case "enqueue":
 		return strconv.ParseInt(result.(string), 10, 64)
-	case "heartbeat", "complete", "cancel":
+	case "heartbeat", "complete", "cancel", "retry":
 		return result == "true", nil
 	default: // fail: new state or NULL
 		return result, nil

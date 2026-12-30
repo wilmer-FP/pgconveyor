@@ -1,6 +1,6 @@
 # pgconveyor — design
 
-Status: **implemented, except the metrics of the workers (section 12)** · Last updated: 2026-12-30
+Status: **implemented** · Last updated: 2026-12-30
 
 pgconveyor is a background job queue that lives in PostgreSQL. Its protocol is a set of SQL functions, so a Go service and a Python service enqueue and process jobs with the same semantics. Go is the reference implementation; a small Python client lets [DermAI](https://github.com/wilmer-FP/dermai) move image analysis out of the HTTP request.
 
@@ -202,7 +202,9 @@ No figure is published without the script, the commit and the machine that produ
 
 ## 12. Observability
 
-`conveyorctl serve-metrics` exports what the database knows, in the Prometheus text format:
+Metrics come from two places, because neither knows everything.
+
+**What the database knows**, exported by `conveyorctl serve-metrics`. One per database is enough:
 
 | Metric | Type | Meaning |
 |---|---|---|
@@ -211,9 +213,32 @@ No figure is published without the script, the commit and the machine that produ
 
 An alert on the second says that workers are not keeping up, or not running. Each scrape counts the whole table: 0.14 s with a million finished jobs, on two cores of a cloud machine, so prune old jobs and do not scrape every second.
 
-What only the workers know is **not exported yet**: `conveyor_jobs_enqueued_total`, `conveyor_jobs_finished_total{state}`, `conveyor_job_duration_seconds` (histogram) and `conveyor_lease_lost_total`.
+**What only a worker knows**, exported by each worker process, with the same names in Go (package `metrics`) and Python (`pgconveyor.prometheus`):
 
-Both workers already log each failure, lost job and interruption with the job id, kind and attempt: through `log/slog` in Go and `logging` in Python.
+| Metric | Type | Meaning |
+|---|---|---|
+| `conveyor_job_attempts_total{queue, kind, outcome}` | counter | Attempts that ended |
+| `conveyor_job_duration_seconds{queue, kind}` | histogram | Time that handlers took, whatever the outcome |
+
+| `outcome` | The attempt |
+|---|---|
+| `succeeded` | finished the job |
+| `retried` | failed, and the job will run again |
+| `discarded` | failed, and was the last one |
+| `lost` | could not record its result: the job was cancelled, another worker had taken it, or the database did not answer |
+| `interrupted` | was cut short by the worker's shutdown |
+
+An example scrape is in [`contract/metrics/scrape.prom`](../contract/metrics/scrape.prom). The tests of both clients feed the attempts in the file next to it to their metrics, and compare the result with it.
+
+Both clients keep Prometheus out of the core: the worker calls a function after each attempt (`OnAttempt`, `on_attempt`) and the metrics are one such function, so that another system can be plugged in the same way.
+
+Decisions that differ from the first version of this document:
+
+- **There is no `conveyor_jobs_enqueued_total`.** Enqueuing belongs to the caller's transaction, and the client does not know whether that transaction commits, or whether an idempotency key made it return an existing job. The number would be wrong exactly when something fails.
+- **Attempts are counted instead of finished jobs and lost leases.** One counter with the outcome says both, and also how many attempts fail and are retried, which is the first sign of a broken dependency.
+- **Jobs without a handler count under the kind `(unregistered)`.** Whoever may enqueue chooses the kind. As a label it would create new series for each invented kind, for as long as the process lives.
+
+**Logs.** Every record about a job has `queue`, `worker_id`, `job_id`, `kind` and `attempt`: as `log/slog` attributes in Go, and as `extra` fields of the logger `pgconveyor` in Python. Failures are warnings, and successes are only logged at debug level, because the counters already say how many there are.
 
 ## 13. Security
 

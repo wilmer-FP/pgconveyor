@@ -2,7 +2,7 @@
 
 Background jobs in PostgreSQL with tested delivery guarantees. The queue protocol is a set of SQL functions, so Go and Python services enqueue and process jobs with the same semantics, and a job can be enqueued in the same transaction as the data it refers to.
 
-> **Status: 0.1.** The protocol, the Go and Python clients and their workers are complete and tested; [DermAI](https://github.com/wilmer-FP/dermai) runs its image analyses on them. The API may still change before 1.0. The next version, on `main`, adds the `conveyorctl` command line and queue metrics.
+> **Status: 0.2.** The protocol, the Go and Python clients and workers, and the command line are complete and tested; [DermAI](https://github.com/wilmer-FP/dermai) runs its image analyses on them. The API may still change before 1.0.
 
 ## Why
 
@@ -15,7 +15,8 @@ DermAI used to analyze each image inside the HTTP request: a slow analysis held 
 - Exactly-once effects for handlers that write to the same database, by completing the job in their transaction.
 - Retries with exponential backoff and jitter; discarded jobs keep every error.
 - Workers for Go and Python with graceful shutdown.
-- A command line to migrate, inspect, retry, cancel and prune, which also serves queue metrics to Prometheus.
+- A command line to migrate, inspect, retry, cancel and prune.
+- Prometheus metrics of the queues and of the workers, and structured logs.
 
 ## Guarantees
 
@@ -41,11 +42,11 @@ On a desktop with a Ryzen 5 8500G and PostgreSQL 17 in Docker, one worker finish
 Requires PostgreSQL 16 or 17, and Go 1.26 or Python 3.11 or later.
 
 ```sh
-go get github.com/wilmer-FP/pgconveyor@v0.1.0
+go get github.com/wilmer-FP/pgconveyor@v0.2.0
 ```
 
 ```sh
-pip install https://github.com/wilmer-FP/pgconveyor/releases/download/v0.1.0/pgconveyor-0.1.0-py3-none-any.whl
+pip install https://github.com/wilmer-FP/pgconveyor/releases/download/v0.2.0/pgconveyor-0.2.0-py3-none-any.whl
 ```
 
 ## Enqueuing from Go
@@ -151,7 +152,38 @@ $ conveyorctl prune --older-than 30d
 deleted 1204 jobs
 ```
 
-Finished jobs stay in the table until you prune them. `conveyorctl serve-metrics` exports the depth of each queue and how long its oldest job has waited; the metrics are described in [section 12 of the design](docs/design.md#12-observability).
+Finished jobs stay in the table until you prune them. The next section covers `conveyorctl serve-metrics`.
+
+## Metrics and logs
+
+`conveyorctl serve-metrics` exports the state of the queues to Prometheus, and each worker counts and times its own attempts:
+
+```go
+worker, err := pgconveyor.NewWorker(pool, handlers, pgconveyor.WorkerConfig{
+	OnAttempt: metrics.NewObserver(prometheus.DefaultRegisterer),
+	Logger:    slog.New(slog.NewJSONHandler(os.Stderr, nil)),
+})
+http.Handle("/metrics", promhttp.Handler())
+```
+
+```
+conveyor_jobs{queue="analysis",state="available"} 3
+conveyor_oldest_available_job_age_seconds{queue="analysis"} 12.5
+conveyor_job_attempts_total{kind="dermai.analyze_image",outcome="succeeded",queue="analysis"} 2
+conveyor_job_attempts_total{kind="dermai.analyze_image",outcome="retried",queue="analysis"} 1
+conveyor_job_duration_seconds_sum{kind="dermai.analyze_image",queue="analysis"} 47.75
+conveyor_job_duration_seconds_count{kind="dermai.analyze_image",queue="analysis"} 4
+```
+
+Three queries that answer the usual questions:
+
+| Question | PromQL |
+|---|---|
+| Is anybody taking the jobs? | `conveyor_oldest_available_job_age_seconds > 300` |
+| What share of the attempts fails? | `sum(rate(conveyor_job_attempts_total{outcome=~"retried\|discarded"}[5m])) / sum(rate(conveyor_job_attempts_total[5m]))` |
+| How long do 95% of them take? | `histogram_quantile(0.95, sum by (kind, le) (rate(conveyor_job_duration_seconds_bucket[5m])))` |
+
+[Section 12 of the design](docs/design.md#12-observability) describes each metric and why there is none for enqueued jobs. Every log record about a job says its queue, worker, id, kind and attempt.
 
 ## Development
 

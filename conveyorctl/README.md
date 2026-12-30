@@ -2,7 +2,9 @@
 
 Operates a [pgconveyor](../README.md) job queue from the command line. One executable, for Linux, macOS and Windows.
 
-> **Not released yet.** Version 0.2 will publish the executables. Until then, [build it](#building).
+## Installing
+
+Download the executable for your platform from the [releases](https://github.com/wilmer-FP/pgconveyor/releases), check it against `SHA256SUMS`, rename it to `conveyorctl` and put it in your `PATH`. There is nothing else to install. The executables are not signed, so macOS and Windows ask for confirmation the first time. You can also [build it](#building).
 
 ## Connecting
 
@@ -54,7 +56,7 @@ scrape_configs:
   for: 5m
 ```
 
-The endpoint has no authentication. If it must listen on another address, restrict who can reach it. The metrics of the workers themselves, such as how long jobs take, do not exist yet ([design, section 12](../docs/design.md#12-observability)).
+The endpoint has no authentication. If it must listen on another address, restrict who can reach it. How long jobs take and how many fail is exported by the workers ([design, section 12](../docs/design.md#12-observability)).
 
 ## Building
 

@@ -53,3 +53,7 @@ Every function in the `conveyor` schema must be called by at least one vector; a
 | `available` → `cancelled`, `running` → `cancelled` | `cancel.json` |
 | `discarded` → `available` (retried by an operator) | `retry.json` |
 | Terminal states are otherwise final | `cancel.json`, `complete.json`, `retry.json` |
+
+## Metrics
+
+`metrics/` does the same for the Prometheus metrics of the workers: `attempts.json` is a list of attempts, and `scrape.prom` is what a worker that made them must export.

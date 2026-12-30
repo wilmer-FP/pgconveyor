@@ -1,7 +1,8 @@
 """Runs the language-neutral vectors of the repository's contract/ directory.
 
 The Go tests run the same files. Here every call goes through ``pgconveyor._protocol``, the only
-module of this package that calls the SQL functions.
+module of this package that calls the SQL functions, except ``retry``, which is for operators and
+has no Python API.
 """
 
 import json
@@ -49,6 +50,11 @@ def fail(db: Connection, *, retry_in_seconds: float | None = None, **rest: Any) 
     return _protocol.fail(db, retry_in=seconds(retry_in_seconds), **rest)
 
 
+def retry(db: Connection, *, job_id: int, attempts: int | None = None) -> bool:
+    [retried] = db.execute("SELECT conveyor.retry(%s, %s)", [job_id, attempts]).fetchone() or [None]
+    return bool(retried)
+
+
 FUNCTIONS: dict[str, Callable[..., Any]] = {
     "enqueue": enqueue,
     "claim": claim,
@@ -56,6 +62,7 @@ FUNCTIONS: dict[str, Callable[..., Any]] = {
     "complete": _protocol.complete,
     "fail": fail,
     "cancel": _protocol.cancel,
+    "retry": retry,
 }
 
 

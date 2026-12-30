@@ -3,6 +3,7 @@ package property
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -145,6 +147,21 @@ func (m *model) cancel(id int64) bool {
 	return true
 }
 
+func (m *model) retry(id int64, attempts int32) string {
+	j := m.find(id)
+	if j == nil || j.State != "discarded" {
+		return "false"
+	}
+	for _, other := range m.jobs {
+		if j.Key != nil && other.unfinished() && other.Queue == j.Queue && other.Key != nil && *other.Key == *j.Key {
+			return "key taken"
+		}
+	}
+	j.State, j.Due = "available", true
+	j.MaxAttempts = max(j.MaxAttempts, j.Attempt+attempts)
+	return "true"
+}
+
 // TestFunctionsMatchTheModel runs random calls against PostgreSQL and the
 // model, and compares every result and, after every call, the whole table.
 func TestFunctionsMatchTheModel(t *testing.T) {
@@ -202,7 +219,10 @@ func (r *modelRun) step() {
 	case n < 86:
 		r.compare(fmt.Sprintf("cancel(%d)", id), r.model.cancel(id),
 			query[bool](r, "SELECT conveyor.cancel($1)", id))
-	case n < 95:
+	case n < 90:
+		id, attempts := r.anyDiscarded(id), 1+r.rng.Int32N(2)
+		r.compare(fmt.Sprintf("retry(%d, %d)", id, attempts), r.model.retry(id, attempts), r.retry(id, attempts))
+	case n < 96:
 		r.log = append(r.log, fmt.Sprintf("the lease of %d expires", id))
 		if j := r.model.find(id); j != nil && j.State == "running" {
 			j.Expired = true
@@ -230,14 +250,24 @@ func (r *modelRun) anyToken() (id int64, attempt int32) {
 	return j.ID, j.Attempt + pick[int32](r.rng, 0, 0, 0, 0, -1, 1)
 }
 
-func (r *modelRun) running() []*job {
-	var running []*job
+func (r *modelRun) running() []*job { return r.inState("running") }
+
+// anyDiscarded returns a discarded job, or now and then the one given.
+func (r *modelRun) anyDiscarded(id int64) int64 {
+	if discarded := r.inState("discarded"); len(discarded) > 0 && r.rng.IntN(5) > 0 {
+		return pick(r.rng, discarded...).ID
+	}
+	return id
+}
+
+func (r *modelRun) inState(state string) []*job {
+	var jobs []*job
 	for _, j := range r.model.jobs {
-		if j.State == "running" {
-			running = append(running, j)
+		if j.State == state {
+			jobs = append(jobs, j)
 		}
 	}
-	return running
+	return jobs
 }
 
 func (r *modelRun) someTime() time.Duration {
@@ -279,6 +309,19 @@ func (r *modelRun) claim(queue string, batch int) []string {
 		r.t.Fatal(err)
 	}
 	return claimed
+}
+
+func (r *modelRun) retry(id int64, attempts int32) string {
+	var retried bool
+	err := r.pool.QueryRow(context.Background(), "SELECT conveyor.retry($1, $2)", id, attempts).Scan(&retried)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return "key taken"
+	}
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return fmt.Sprint(retried)
 }
 
 func (r *modelRun) compare(call string, want, got any) {

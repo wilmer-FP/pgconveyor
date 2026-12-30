@@ -5,7 +5,7 @@ Client and worker for [pgconveyor](https://github.com/wilmer-FP/pgconveyor), a j
 Requires Python 3.11 or later, PostgreSQL 16 or 17 and [psycopg 3](https://www.psycopg.org/). SQLAlchemy is optional.
 
 ```sh
-pip install https://github.com/wilmer-FP/pgconveyor/releases/download/v0.1.0/pgconveyor-0.1.0-py3-none-any.whl
+pip install https://github.com/wilmer-FP/pgconveyor/releases/download/v0.2.0/pgconveyor-0.2.0-py3-none-any.whl
 ```
 
 ## Install the schema
@@ -82,6 +82,24 @@ Handlers run in threads. What a handler does decides what happens to its job:
 `job.is_last_attempt` tells a handler whether a failure now is final.
 
 Delivery is **at least once**. A worker that dies is noticed when its lease expires (30 seconds by default) and the job runs again, so a handler must either be idempotent or finish with `job.complete` in the transaction that stores its result.
+
+## Metrics and logs
+
+```sh
+pip install 'pgconveyor[prometheus] @ https://github.com/wilmer-FP/pgconveyor/releases/download/v0.2.0/pgconveyor-0.2.0-py3-none-any.whl'
+```
+
+```python
+import prometheus_client
+import pgconveyor.prometheus
+
+worker = pgconveyor.Worker(DATABASE_URL, handlers, on_attempt=pgconveyor.prometheus.observer())
+prometheus_client.start_http_server(9000)
+```
+
+It exports `conveyor_job_attempts_total`, by queue, kind and outcome, and the histogram `conveyor_job_duration_seconds`, with the same names as the Go worker ([what they mean](https://github.com/wilmer-FP/pgconveyor/blob/main/docs/design.md#12-observability)). For another system, pass your own `on_attempt`: it receives an `Attempt` after each one.
+
+The worker logs to the logger `pgconveyor`. Records about a job carry `queue`, `worker_id`, `job_id`, `kind` and `attempt` as extra fields, for formatters that write them, such as JSON ones.
 
 ## Limits of threads
 

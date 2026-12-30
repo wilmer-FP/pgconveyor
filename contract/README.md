@@ -34,7 +34,7 @@ Results to match:
 |---|---|
 | `enqueue` | Job id, matched against a `"$a"` reference. |
 | `claim` | List of jobs in the returned order; each expected object matches only the keys it lists (`id`, `kind`, `args`, `priority`, `attempt`, `max_attempts`). |
-| `heartbeat`, `complete`, `cancel` | `true` or `false`. |
+| `heartbeat`, `complete`, `cancel`, `retry` | `true` or `false`. |
 | `fail` | New state as a string, or `null` when the call was ignored. |
 
 ## Coverage
@@ -51,4 +51,5 @@ Every function in the `conveyor` schema must be called by at least one vector; a
 | `running` → `running` (expired lease, next attempt) | `lease_expiry.json` |
 | `running` → `discarded` (expired lease on the last attempt) | `lease_expiry.json` |
 | `available` → `cancelled`, `running` → `cancelled` | `cancel.json` |
-| Terminal states are final | `cancel.json`, `complete.json` |
+| `discarded` → `available` (retried by an operator) | `retry.json` |
+| Terminal states are otherwise final | `cancel.json`, `complete.json`, `retry.json` |

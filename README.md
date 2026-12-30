@@ -2,7 +2,7 @@
 
 Background jobs in PostgreSQL with tested delivery guarantees. The queue protocol is a set of SQL functions, so Go and Python services enqueue and process jobs with the same semantics, and a job can be enqueued in the same transaction as the data it refers to.
 
-> **Status: 0.1.** The protocol, the Go and Python clients and their workers are complete and tested; [DermAI](https://github.com/wilmer-FP/dermai) runs its image analyses on them. The API may still change before 1.0. The command line and metrics are planned for 0.2.
+> **Status: 0.1.** The protocol, the Go and Python clients and their workers are complete and tested; [DermAI](https://github.com/wilmer-FP/dermai) runs its image analyses on them. The API may still change before 1.0. The next version, on `main`, adds the `conveyorctl` command line and queue metrics.
 
 ## Why
 
@@ -15,6 +15,7 @@ DermAI used to analyze each image inside the HTTP request: a slow analysis held 
 - Exactly-once effects for handlers that write to the same database, by completing the job in their transaction.
 - Retries with exponential backoff and jitter; discarded jobs keep every error.
 - Workers for Go and Python with graceful shutdown.
+- A command line to migrate, inspect, retry, cancel and prune, which also serves queue metrics to Prometheus.
 
 ## Guarantees
 
@@ -132,24 +133,25 @@ pgconveyor.Worker(DATABASE_URL, {"dermai.analyze_image": analyze_image}, queue="
 
 ## Operating the queue
 
-Until `conveyorctl` exists, use SQL as the owner of the schema. Finished jobs stay in the table until you delete them.
+[`conveyorctl`](conveyorctl/README.md) is a single executable that connects with the `DATABASE_URL` of the role that owns the schema.
 
-```sql
--- how many jobs are in each state
-SELECT queue, state, count(*) FROM conveyor.jobs GROUP BY queue, state ORDER BY queue, state;
+```console
+$ conveyorctl stats
+QUEUE     AVAILABLE  RUNNING  SUCCEEDED  CANCELLED  DISCARDED  OLDEST WAITING
+analysis          1        0          0          0          1  4s
 
--- the last jobs that were given up on, and why
-SELECT id, kind, args, errors FROM conveyor.jobs
-WHERE state = 'discarded' ORDER BY finished_at DESC LIMIT 20;
+$ conveyorctl list --state discarded
+     ID  QUEUE     KIND                  STATE      ATTEMPT  RUN AT (UTC)         LAST ERROR
+1000001  analysis  dermai.analyze_image  discarded  1/5      2026-12-30 19:32:58  CUDA out of memory
 
--- cancel a job
-SELECT conveyor.cancel(42);
+$ conveyorctl retry 1000001
+retried job 1000001
 
--- delete jobs that finished more than 30 days ago
-DELETE FROM conveyor.jobs WHERE finished_at < now() - interval '30 days';
+$ conveyorctl prune --older-than 30d
+deleted 1204 jobs
 ```
 
-To run a discarded job again, enqueue a new one with the same arguments.
+Finished jobs stay in the table until you prune them. `conveyorctl serve-metrics` exports the depth of each queue and how long its oldest job has waited; the metrics are described in [section 12 of the design](docs/design.md#12-observability).
 
 ## Development
 
@@ -177,13 +179,13 @@ export PGCONVEYOR_TEST_PG_RESTART='docker restart pg'
 go test -race -run TestWorkersSurviveDatabaseRestart -v ./chaos/
 ```
 
-The SQL contract is pinned down by language-neutral test vectors in [`contract/`](contract/README.md), which every client must pass. The Python package has [its own checks](python/README.md#development).
+The SQL contract is pinned down by language-neutral test vectors in [`contract/`](contract/README.md), which every client must pass. The Python package has [its own checks](python/README.md#development), and so does [`conveyorctl`](conveyorctl/README.md#development).
 
-Migrations live in `schema/migrations` as numbered SQL files, are embedded in the module and are applied by `migrate.Up`: in one transaction, under an advisory lock, recording a SHA-256 checksum of each file. An applied migration must never be edited; add a new one instead.
+Migrations live in `schema/migrations` as numbered SQL files, are embedded in every client and are applied by `migrate.Up`, `pgconveyor.migrate` or `conveyorctl migrate`: in one transaction, under an advisory lock, recording a SHA-256 checksum of each file. An applied migration must never be edited; add a new one instead, copy it to the Python package and add its name to `conveyorctl/src/migrate.rs`. Tests fail if either is forgotten.
 
-The design and its reasons are in [docs/design.md](docs/design.md) and four decision records: [the protocol in PostgreSQL](docs/adr/0001-protocol-in-postgresql-functions.md), [at-least-once with fencing](docs/adr/0002-at-least-once-with-attempt-fencing.md), [Go as the reference runtime](docs/adr/0003-go-as-reference-runtime.md) and [threads in the Python worker](docs/adr/0004-threads-and-two-connections-in-python.md). Changes are listed in the [changelog](CHANGELOG.md).
+The design and its reasons are in [docs/design.md](docs/design.md) and five decision records: [the protocol in PostgreSQL](docs/adr/0001-protocol-in-postgresql-functions.md), [at-least-once with fencing](docs/adr/0002-at-least-once-with-attempt-fencing.md), [Go as the reference runtime](docs/adr/0003-go-as-reference-runtime.md), [threads in the Python worker](docs/adr/0004-threads-and-two-connections-in-python.md) and [Rust for the command line](docs/adr/0005-conveyorctl-in-rust.md). Changes are listed in the [changelog](CHANGELOG.md).
 
-To release a version, set it in `python/pyproject.toml`, add its section to the changelog and push the tag `vX.Y.Z`; a workflow checks that they agree and publishes the release.
+To release a version, set it in `python/pyproject.toml` and `conveyorctl/Cargo.toml`, add its section to the changelog and push the tag `vX.Y.Z`; a workflow checks that they agree and publishes the release.
 
 ## Prior art
 

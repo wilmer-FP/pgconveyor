@@ -154,8 +154,15 @@ type WorkerConfig struct {
 	// WorkerID identifies this worker in conveyor.jobs.worker_id.
 	// Default: host name, process id and a random suffix.
 	WorkerID string
-	// Logger receives operational logs. Default slog.Default().
+	// Logger receives operational logs. Every record about a job has the
+	// attributes queue, worker_id, job_id, kind and attempt.
+	// Default slog.Default().
 	Logger *slog.Logger
+	// OnAttempt, if set, is called after each attempt, once its result has
+	// been recorded. It is called by several goroutines at once, and a slow
+	// call takes up one of the Concurrency slots. Package metrics provides one
+	// for Prometheus.
+	OnAttempt func(Attempt)
 }
 
 // Worker claims and runs the jobs of one queue.
@@ -291,7 +298,7 @@ func (w *Worker) drain(running *sync.WaitGroup, inFlight int, stopJobs context.C
 		close(done)
 	}()
 	if inFlight > 0 {
-		w.log.Info("shutting down; waiting for running jobs", "jobs", inFlight, "timeout", w.cfg.ShutdownTimeout)
+		w.log.Info("shutting down; waiting for running jobs", "jobs", inFlight, "timeout_seconds", w.cfg.ShutdownTimeout.Seconds())
 	}
 
 	timer := time.NewTimer(w.cfg.ShutdownTimeout)
@@ -378,23 +385,45 @@ func (w *Worker) runJob(jobsCtx context.Context, job rawJob) {
 	stopHeartbeats := make(chan struct{})
 	heartbeats.Go(func() { w.heartbeat(ctx, cancel, job, stopHeartbeats, log) })
 
+	started := time.Now()
 	err := w.handle(ctx, job)
+	duration := time.Since(started)
 
 	close(stopHeartbeats)
 	heartbeats.Wait()
 
+	outcome := w.finish(ctx, job, err, log.With("duration_seconds", duration.Seconds()))
+	if w.cfg.OnAttempt != nil {
+		w.cfg.OnAttempt(Attempt{
+			JobID:    job.id,
+			Queue:    w.cfg.Queue,
+			Kind:     job.kind,
+			Number:   int(job.attempt),
+			Outcome:  outcome,
+			Duration: duration,
+			Err:      err,
+		})
+	}
+}
+
+// finish decides what the handler's result means and records it.
+func (w *Worker) finish(ctx context.Context, job rawJob, err error, log *slog.Logger) Outcome {
 	// A failure after the job was lost or the worker stopped is usually the
 	// interruption itself: recording it would spend a retry, or discard a
 	// job on its last attempt. The job is left to fencing or lease expiry.
 	// A success is always recorded; fencing rejects it if the job was lost.
 	if cause := context.Cause(ctx); err != nil && cause != nil {
 		log.Info("job interrupted", "cause", cause, "handler_error", err)
-		return
+		if errors.Is(cause, ErrJobLost) {
+			return OutcomeLost
+		}
+		return OutcomeInterrupted
 	}
-	if err == nil && job.completion.isDone() {
-		return // recorded by the handler's transaction
+	if err == nil && job.completion.isDone() { // recorded by the handler's transaction
+		log.Debug("job succeeded")
+		return OutcomeSucceeded
 	}
-	w.record(job, err, log)
+	return w.record(job, err, log)
 }
 
 // handle runs the handler, turning a panic into an error.
@@ -406,7 +435,7 @@ func (w *Worker) handle(ctx context.Context, job rawJob) (err error) {
 	}()
 	h, ok := w.handlers[job.kind]
 	if !ok {
-		return fmt.Errorf("no handler registered for kind %q", job.kind)
+		return fmt.Errorf("%w for kind %q", ErrNoHandler, job.kind)
 	}
 	return h(ctx, job)
 }
@@ -466,7 +495,7 @@ func (w *Worker) renewLease(ctx context.Context, job rawJob, timeout time.Durati
 
 // record stores the handler's result. It runs after the handler returned,
 // so it uses its own context.
-func (w *Worker) record(job rawJob, handlerErr error, log *slog.Logger) {
+func (w *Worker) record(job rawJob, handlerErr error, log *slog.Logger) Outcome {
 	ctx, cancel := context.WithTimeout(context.Background(), w.cfg.Lease)
 	defer cancel()
 
@@ -474,10 +503,14 @@ func (w *Worker) record(job rawJob, handlerErr error, log *slog.Logger) {
 		var ok bool
 		if err := w.pool.QueryRow(ctx, "SELECT conveyor.complete($1, $2)", job.id, job.attempt).Scan(&ok); err != nil {
 			log.Error("complete failed", "error", err)
-		} else if !ok {
-			log.Warn("job lost before it could be completed")
+			return OutcomeLost
 		}
-		return
+		if !ok {
+			log.Warn("job lost before it could be completed")
+			return OutcomeLost
+		}
+		log.Debug("job succeeded")
+		return OutcomeSucceeded
 	}
 
 	var (
@@ -499,10 +532,16 @@ func (w *Worker) record(job rawJob, handlerErr error, log *slog.Logger) {
 	switch {
 	case err != nil:
 		log.Error("fail failed", "error", err, "handler_error", handlerErr)
+		return OutcomeLost
 	case state == nil:
 		log.Warn("job lost before its failure could be recorded", "handler_error", handlerErr)
+		return OutcomeLost
+	case *state == "discarded":
+		log.Warn("job failed and was discarded", "error", handlerErr)
+		return OutcomeDiscarded
 	default:
-		log.Warn("job failed", "error", handlerErr, "state", *state, "retry_in", retryIn)
+		log.Warn("job failed and will be retried", "error", handlerErr, "retry_in_seconds", retryIn.Seconds())
+		return OutcomeRetried
 	}
 }
 

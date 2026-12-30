@@ -1,0 +1,4 @@
+# Building the TLS library with Visual Studio needs the NASM assembler; this uses the objects it ships
+# when NASM is not installed. Other platforms ignore it.
+[env]
+AWS_LC_SYS_PREBUILT_NASM = "1"
